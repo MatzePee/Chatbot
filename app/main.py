@@ -1966,6 +1966,18 @@ def save_comfyui(comfy_url: str = Form(...), comfy_model: str = Form(...), comfy
     return RedirectResponse('/settings/shared?view=comfyui&saved=settings', status_code=303)
 
 
+@app.post('/settings/shared/video-tools', dependencies=[Depends(_settings_admin)])
+def install_video_tools():
+    from autoposter.services import video_tools
+    if preview_enabled():
+        raise HTTPException(403, "Installation im Mitlesemodus gesperrt.")
+    try:
+        video_tools.install()
+    except ValueError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    return {"ready": all(video_tools.paths().values())}
+
+
 @app.post('/settings/shared/urls', dependencies=[Depends(_settings_admin)])
 async def save_common_urls(request: Request):
     form = await request.form()
@@ -1988,6 +2000,9 @@ def shared_settings_page(request: Request, saved: str = "", section: str = "shar
         value = appconfig.current(key)
         if value is not None:
             values[key] = value
+    if section == "shared" and request.query_params.get("view") == "system":
+        from autoposter.services import video_tools
+        ctx["missing_video_tools"] = [name for name, path in video_tools.paths().items() if not path]
     ctx.update(s=values, saved=saved, workspace_area="settings",
                settings_section=section)
     return templates.TemplateResponse("autopost_settings.html" if section != "shared" else "shared_settings.html", ctx)

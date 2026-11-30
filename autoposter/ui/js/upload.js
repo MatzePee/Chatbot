@@ -135,7 +135,7 @@ export function createDropZone({ channels = [], onDone = () => {}, compact = fal
     h('div', { class: 'dropzone-icon' }, '⇪'),
     h('div', {}, h('b', {}, 'Bilder oder MP4 hierher ziehen'), ' oder ',
       h('button', { class: 'ghost', onClick: () => fileInput.click() }, 'Dateien auswählen')),
-    h('div', { class: 'hint' }, 'JPEG, PNG, WebP, MP4 (H.264/AAC, bis 50 MB; X, Fanvue und Telegram) oder Bild-ZIP · ganze Ordner sind möglich. Videos werden ohne zusätzliches Bildwasserzeichen veröffentlicht.'),
+    h('div', { class: 'hint' }, 'JPEG, PNG, WebP, MP4 (bis 50 MB, für X, Fanvue und Telegram) oder Bild-ZIP · ganze Ordner sind möglich. Andere Codecs werden beim Import in H.264 bzw. AAC umgewandelt. Videos werden ohne zusätzliches Bildwasserzeichen veröffentlicht.'),
     fileInput,
   )
 

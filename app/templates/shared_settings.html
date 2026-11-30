@@ -145,6 +145,12 @@
 {% endif %}
 {% if settings_view == 'system' %}
 <div id="system-overview"></div>
+<section class="card" id="video-tools">
+  <h2>MP4-Import</h2>
+  <p role="status">{% if missing_video_tools is undefined %}Der laufende Dienst liefert noch keinen Werkzeugstatus. Bitte MP CreatorStudio unter Dienststeuerung neu starten.{% elif missing_video_tools %}Für den MP4-Import fehlen noch folgende Werkzeuge: {{ missing_video_tools|join(', ') }}.{% else %}FFmpeg und FFprobe sind einsatzbereit.{% endif %}</p>
+  {% if missing_video_tools %}<button type="button" class="btn-primary"{% if preview %} disabled title="Im Mitlesemodus gesperrt"{% endif %}>Fehlende Module installieren</button>{% endif %}
+</section>
+<script src="/static/video-tools.js" defer></script>
 <div class="card"><h2>Diagnose</h2><p>Systemzustand, Ressourcen und Protokolle prüfen.</p><a class="btn" href="/system">Systemübersicht öffnen</a></div>
 <div class="card" id="service-controls">
   <h2>Dienststeuerung</h2>
