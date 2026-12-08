@@ -15,6 +15,7 @@ CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 def main():
     image = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='640' height='480'%3E%3Crect width='640' height='480' fill='%23dce9f5'/%3E%3C/svg%3E"
     assets = {str(i): dict(id=str(i), filename=f"Bild-{i}.jpg", tags=[], nsfw_level="sfw",
+                          priority=-1 if i == 2 else 0,
                           lifecycle="new", width=640, height=480, bytes=1000, mime="image/jpeg",
                           url=image, thumb_url=image, history=[], open_channels=[],
                           assigned_channel_ids=[], used_channel_ids=[], scheduled_channel_ids=[], usage_count=0, set_ids=[], set_names=[])
@@ -43,6 +44,8 @@ def main():
             if path.startswith("/autoposter/"):
                 file = ROOT / "autoposter/ui" / path.removeprefix("/autoposter/")
                 return route.fulfill(body=file.read_bytes(), content_type="text/css" if file.suffix == ".css" else "text/javascript")
+            if path == "/static/platform-icons/x.jpg":
+                return route.fulfill(path=ROOT / "app" / path.lstrip("/"))
             if path == "/api/v1/channels":
                 return route.fulfill(json=channels)
             if path in ("/api/v1/views", "/api/v1/media/tags", "/api/v1/sets"):
@@ -51,7 +54,13 @@ def main():
                 return route.fulfill(json={"total": 3})
             if path == "/api/v1/media/search":
                 q = request.post_data_json
-                return route.fulfill(json={"items": [assets["3"]] if q.get("cursor") else [assets["1"], assets["2"]], "next_cursor": None if q.get("cursor") else "page2"})
+                priority = q.get("priority")
+                items = [asset for asset in assets.values() if priority is None or asset["priority"] == priority]
+                sort = q.get("sort")
+                if sort in ("priority_desc", "priority_asc"):
+                    items.sort(key=lambda asset: asset["priority"], reverse=sort == "priority_desc")
+                has_more = not q.get("cursor") and len(items) > 2
+                return route.fulfill(json={"items": items[2:] if q.get("cursor") else items[:2], "next_cursor": "page2" if has_more else None})
             if path == "/api/v1/assignments/batch":
                 payload = request.post_data_json
                 for id in payload["asset_ids"]:
@@ -93,17 +102,23 @@ def main():
         page.screenshot(path="/private/tmp/library-detail-desktop.png", full_page=True)
         assert "Dieses Bild darf" not in dialog.inner_text()
         assert dialog.get_by_role("button", name="Speichern", exact=True).count() == 0
-        dialog.locator("select").select_option("explicit")
-        expect(dialog.get_by_role("status")).to_have_text("Gespeichert")
+        category = dialog.get_by_role("combobox", name="Bildkategorie")
+        tags = dialog.get_by_role("textbox", name="Tags (kommagetrennt)")
+        save_status = dialog.get_by_role("status", name="Speicherstatus")
+        category.select_option("explicit")
+        expect(save_status).to_have_text("Gespeichert")
         assert assets["1"]["nsfw_level"] == "explicit"
+        dialog.get_by_role("combobox", name="Planungspriorität").select_option("1")
+        expect(save_status).to_have_text("Gespeichert")
+        assert assets["1"]["priority"] == 1
         # Pending tag edits are flushed before switching images, not lost to debounce.
-        dialog.locator("input").fill("eins, zwei")
+        tags.fill("eins, zwei")
         dialog.get_by_role("button", name="Nächstes Bild").click()
         expect(dialog.locator("h3")).to_have_text("Bild-2.jpg")
         assert assets["1"]["tags"] == ["eins", "zwei"]
         dialog.get_by_role("button", name="Vorheriges Bild").click()
-        expect(dialog.locator("input")).to_have_value("eins, zwei")
-        expect(dialog.locator("select")).to_have_value("explicit")
+        expect(tags).to_have_value("eins, zwei")
+        expect(category).to_have_value("explicit")
         dialog.get_by_role("button", name="+ Test X", exact=True).click()
         expect(dialog.get_by_role("button", name="+ Test X", exact=True)).to_have_count(0)
         expect(dialog.locator("h3")).to_have_text("Bild-1.jpg")
@@ -117,15 +132,15 @@ def main():
         expect(dialog.get_by_role("button", name="Nächstes Bild")).to_be_disabled()
         # Failed saves keep the same dialog and values, including Escape and header X.
         fail["enabled"] = True
-        dialog.locator("input").fill("nicht verlieren")
+        tags.fill("nicht verlieren")
         dialog.get_by_role("button", name="Vorheriges Bild").click()
-        expect(dialog.get_by_role("status")).to_contain_text("Nicht gespeichert")
+        expect(save_status).to_contain_text("Nicht gespeichert")
         expect(dialog.locator("h3")).to_have_text("Bild-3.jpg")
         page.keyboard.press("Escape")
-        expect(dialog.get_by_role("status")).to_contain_text("Nicht gespeichert")
+        expect(save_status).to_contain_text("Nicht gespeichert")
         dialog.locator(".modal-head button").click()
-        expect(dialog.get_by_role("status")).to_contain_text("Nicht gespeichert")
-        expect(dialog.locator("input")).to_have_value("nicht verlieren")
+        expect(save_status).to_contain_text("Nicht gespeichert")
+        expect(tags).to_have_value("nicht verlieren")
         fail["enabled"] = False
         dialog.get_by_role("button", name="Schließen", exact=True).click()
         expect(dialog).to_have_count(0)
@@ -133,15 +148,29 @@ def main():
         # Fast consecutive category changes must finish in the latest selected state.
         page.locator(".tile").nth(1).click()
         expect(dialog.locator("h3")).to_have_text("Bild-2.jpg")
-        page.evaluate("""() => { const s = document.querySelector('.modal select');
+        category.evaluate("""s => {
             for (const v of ['explicit', 'sfw', 'explicit']) { s.value=v; s.dispatchEvent(new Event('change')); } }""")
-        expect(dialog.get_by_role("status")).to_have_text("Gespeichert")
+        expect(save_status).to_have_text("Gespeichert")
         dialog.get_by_role("button", name="Schließen", exact=True).click()
         expect(dialog).to_have_count(0)
         assert assets["2"]["nsfw_level"] == "explicit"
+        page.set_viewport_size({"width": 390, "height": 844})
+        page.get_by_role("button", name="Filter", exact=True).click()
+        priority_filter = page.get_by_role("combobox", name="Prio", exact=True)
+        tiles = page.locator(".tile .cap")
+        priority_filter.select_option("0")
+        expect(tiles).to_have_text(["Bild-3.jpg"])
+        priority_filter.select_option("")
+        sort = page.get_by_role("combobox", name="Sortierreihenfolge")
+        sort.select_option("priority_asc")
+        expect(tiles).to_have_text(["Bild-2.jpg", "Bild-3.jpg"])
+        page.get_by_role("button", name="Mehr laden").click()
+        expect(tiles).to_have_text(["Bild-2.jpg", "Bild-3.jpg", "Bild-1.jpg"])
+        sort.select_option("priority_desc")
+        expect(tiles.first).to_have_text("Bild-1.jpg")
         assert not errors, errors
         assert not unexpected, unexpected
-        print(f"Library UI OK: autosave, serialized writes, navigation, pagination, assignments, archive, close/error protection ({len(writes)} simulated writes)")
+        print(f"Library UI OK: autosave, navigation, priority filtering and sorting, pagination ({len(writes)} simulated writes)")
         browser.close()
 
 

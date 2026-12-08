@@ -6,8 +6,10 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from autoposter.models import Audience, PostingPolicy
-from autoposter.schemas import AssignmentBatch
+from autoposter.api.media import update
+from autoposter.api.posts import create_post, plan_range
+from autoposter.models import Audience, Post, PostingPolicy, User
+from autoposter.schemas import AssignmentBatch, MediaUpdate, PlanRangeRequest, PostCreate
 from autoposter.services import assignment, media as media_service, planner
 from tests.autoposter.test_duplicates import make_channel, make_image
 
@@ -127,3 +129,38 @@ async def test_planer_setzt_audience_bei_fanvue(db):
     result = await planner.fill_calendar(db, channel_ids=[channel.id], days=3, dry_run=True)
     assert result.slots, "es müssen Slots geplant werden"
     assert all(s.audience == Audience.free.value for s in result.slots)
+
+
+@pytest.mark.asyncio
+async def test_calendar_prioritizes_media_and_accepts_explicit_library_choice(db):
+    channel = await make_channel(db, "Kalender")
+    normal, high, chosen = [
+        await media_service.ingest(db, filename=f"{i}.jpg", data=make_image(i))
+        for i in range(3)
+    ]
+    user = User(email="editor@example.test", password_hash="unused")
+    db.add(user)
+    await db.flush()
+    assert (await update(high.id, MediaUpdate(priority=1), db=db, _=user)).priority == 1
+    await assignment.assign(
+        db, AssignmentBatch(asset_ids=[normal.id, high.id], channel_ids=[channel.id])
+    )
+    day = datetime.now(timezone.utc).date() + timedelta(days=2)
+    payload = PlanRangeRequest(
+        channel_ids=[channel.id], date_from=day, date_to=day,
+        time_from="18:00", time_to="18:00", generate_text=False,
+    )
+    preview = await plan_range(payload, db=db, user=user)
+    assert preview.slots[0].media_asset_ids == [high.id]
+
+    planned = await plan_range(
+        payload.model_copy(update={"media_choice_id": chosen.id, "dry_run": False}),
+        db=db, user=user,
+    )
+    post = await db.get(Post, planned.created_post_ids[0])
+    assert post.media_asset_ids == [str(chosen.id)]
+    draft = await create_post(
+        PostCreate(channel_id=channel.id, type="image_single", media_asset_ids=[normal.id]),
+        db=db, user=user,
+    )
+    assert draft.media_asset_ids == [str(normal.id)]

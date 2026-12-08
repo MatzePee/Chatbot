@@ -25,7 +25,7 @@ from autoposter.models import (
     PostingPolicy,
 )
 from autoposter.schemas import ChannelInventory, InventoryOverview
-from autoposter.services import assignment
+from autoposter.services import assignment, telegram_paid
 
 
 def traffic_light(days_left: Optional[float]) -> str:
@@ -56,7 +56,8 @@ async def _avg_images_per_post(db: AsyncSession, channel_id: uuid.UUID) -> float
 async def channel_inventory(db: AsyncSession, channel: Channel) -> ChannelInventory:
     policy: Optional[PostingPolicy] = channel.policy
     posts_per_day = policy.posts_per_day if policy else 1.0
-    text_ratio = policy.text_only_ratio if policy else 0.0
+    interval_days = telegram_paid.interval_days(channel)
+    text_ratio = policy.text_only_ratio if policy and not telegram_paid.is_paid(channel) else 0.0
 
     pool = await assignment.channel_pool(db, channel.id, include_used=True)
     assigned_total = len(pool)
@@ -81,7 +82,7 @@ async def channel_inventory(db: AsyncSession, channel: Channel) -> ChannelInvent
         available += 1
 
     avg_images = await _avg_images_per_post(db, channel.id)
-    consumption = max(0.01, posts_per_day * (1.0 - text_ratio) * avg_images)
+    consumption = max(0.01, posts_per_day * (1.0 - text_ratio) * avg_images) / interval_days
     days_left = available / consumption if consumption else None
     empty_on = (
         datetime.now(timezone.utc) + timedelta(days=days_left) if days_left is not None else None
@@ -110,7 +111,8 @@ async def channel_inventory(db: AsyncSession, channel: Channel) -> ChannelInvent
         available=available,
         used=len(used_ids),
         scheduled=len(scheduled_ids),
-        consumption_per_day=round(consumption, 2),
+        interval_days=interval_days,
+        consumption_per_day=consumption,
         days_left=round(days_left, 1) if days_left is not None else None,
         empty_on=empty_on,
         traffic_light=traffic_light(days_left),

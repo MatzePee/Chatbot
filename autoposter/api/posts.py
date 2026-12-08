@@ -46,7 +46,7 @@ from autoposter.schemas import (
     PreflightResult,
 )
 from autoposter.services.buffer_channels import editable as buffer_editable
-from autoposter.services import lifecycle, media as media_service, planner, publisher, runs
+from autoposter.services import assignment, lifecycle, media as media_service, planner, publisher, runs, telegram_paid
 from autoposter.services.llm import llm
 from autoposter.services.fanvue_channels import audience_for, fixed_audience
 
@@ -135,6 +135,12 @@ async def create_post(
     if not channel:
         raise HTTPException(404, "Kanal nicht gefunden")
 
+    if not telegram_paid.is_paid(channel):
+        for asset_id in payload.media_asset_ids:
+            reason = assignment.check_manual_media(await db.get(MediaAsset, asset_id), channel)
+            if reason:
+                raise HTTPException(422, reason)
+
     post = Post(
         channel_id=payload.channel_id,
         persona_id=channel.persona_id,
@@ -153,7 +159,6 @@ async def create_post(
         pin_after_publish=payload.pin_after_publish,
         created_by=user.id,
     )
-    from autoposter.services import telegram_paid
     await telegram_paid.prepare(db, channel, post)
     db.add(post)
     await db.flush()
@@ -741,6 +746,12 @@ async def approve(
 # Kalender-Automatik
 # --------------------------------------------------------------------------- #
 def _validate_plan(payload: PlanRangeRequest) -> None:
+    if payload.media_choice_id and (
+        len(payload.channel_ids) != 1 or payload.date_from != payload.date_to
+        or payload.image_posts_per_day != 1 or payload.text_posts_per_day != 0
+        or payload.sub_posts_per_day != 0 or payload.free_posts_per_day != 0
+    ):
+        raise HTTPException(400, "Ein bestimmtes Medium kann für genau einen Medienpost gewählt werden.")
     if payload.date_to < payload.date_from:
         raise HTTPException(400, "Das Enddatum liegt vor dem Startdatum")
     if (payload.date_to - payload.date_from).days > 180:

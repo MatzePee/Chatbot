@@ -387,6 +387,58 @@ export default async function renderCalendar() {
   }
 
   // ------------------------------------------------------------ Post anlegen
+  function openLibraryPicker(onSelect) {
+    modal('Medium aus der Bibliothek wählen', (close) => {
+      const search = h('input', { type: 'search', placeholder: 'Dateiname oder Tags', 'aria-label': 'Bibliothek durchsuchen' })
+      const grid = h('div', { class: 'tiles' })
+      const feedback = h('div', { role: 'status', class: 'hint' })
+      const more = h('button', { type: 'button', hidden: true }, 'Mehr laden')
+      let nextCursor, query = '', request = 0
+      const loadMedia = guard(async (appendResults = false) => {
+        const current = ++request
+        if (!appendResults) {
+          query = search.value.trim()
+          clear(grid)
+        }
+        more.hidden = true
+        feedback.textContent = 'Medien werden geladen …'
+        try {
+          const result = await api.searchMedia({
+            status: ['ready'], q: query, limit: 36, cursor: appendResults ? nextCursor : null,
+          })
+          if (current !== request) return
+          for (const asset of result.items) {
+            grid.appendChild(h('button', {
+              type: 'button', title: asset.filename,
+              style: { display: 'grid', gap: '6px', minWidth: '0', textAlign: 'left' },
+              onClick: () => { onSelect(asset); close() },
+            },
+              h('img', { src: asset.thumb_url, alt: '', loading: 'lazy',
+                style: { width: '100%', aspectRatio: '1', objectFit: 'cover', borderRadius: '4px' } }),
+              h('span', { style: { overflowWrap: 'anywhere' } },
+                asset.mime.startsWith('video/') ? 'Video · ' : '', asset.filename),
+            ))
+          }
+          nextCursor = result.next_cursor
+          more.hidden = !nextCursor
+          feedback.textContent = grid.childElementCount ? '' : 'Keine passenden Medien gefunden.'
+        } catch (error) {
+          if (current !== request) return
+          feedback.textContent = 'Medien konnten nicht geladen werden.'
+          more.hidden = !appendResults
+          throw error
+        }
+      })
+      more.addEventListener('click', () => loadMedia(true))
+      loadMedia()
+      return h('div', { class: 'stack' },
+        h('form', { class: 'row', onSubmit: (event) => { event.preventDefault(); loadMedia() } },
+          search, h('button', { type: 'submit' }, 'Suchen')),
+        feedback, grid, more,
+      )
+    }, { wide: true })
+  }
+
   function openAddDialog(day) {
     modal(`Post anlegen — ${fmtDate(day)}`, (close) => {
       const channelSel = h('select', {},
@@ -396,27 +448,59 @@ export default async function renderCalendar() {
         h('option', { value: 'image_single' }, 'Mit Bild oder Video'),
         h('option', { value: 'text_only' }, 'Nur Text'))
       const textArea = h('textarea', { placeholder: 'Text – leer lassen und unten automatisch erzeugen' })
-      const tagsInput = h('input', { placeholder: 'Bild-Tags eingrenzen (optional)' })
+      const tagsInput = h('input', { placeholder: 'Medien-Tags eingrenzen (optional)' })
+      const tagsField = field('Medien-Tags (optional)', tagsInput)
       const autoBox = h('div', { class: 'hint' })
       const offers = h('select', {'aria-label':'Pay-Angebot'})
       let paidUnits = []
-      const offerBox = field('Pay-Angebot für manuelle Auswahl', offers, 'Automatisch erzeugen wählt zufällig aus den freien Angeboten. Der Setpreis gilt für alle Bilder und Videos zusammen.')
-      const updateOffers = guard(async () => {
+      let selectedAsset = null
+      let offerRequest = 0
+      const isPaid = () => state.channels.find(c => c.id === channelSel.value)?.telegram_mode === 'paid'
+      const isText = () => typeSel.value === 'text_only'
+      const offerBox = field('Pay-Angebot', offers, 'Der Setpreis gilt für alle enthaltenen Medien.')
+      const mediaChoice = h('div', { class: 'row' })
+      const mediaField = field('Medium', mediaChoice)
+      const updateMediaChoice = () => {
+        mediaField.hidden = isPaid() || isText()
+        tagsField.hidden = isText() || Boolean(isPaid() ? offers.value : selectedAsset)
+        clear(mediaChoice)
+        append(mediaChoice, [
+          h('span', { class: 'hint', style: { overflowWrap: 'anywhere' } }, selectedAsset?.filename || 'Automatische Auswahl'),
+          h('button', { type: 'button', onClick: () => openLibraryPicker(asset => {
+            selectedAsset = asset
+            updateMediaChoice()
+          }) }, 'Aus Bibliothek wählen'),
+          selectedAsset ? h('button', { type: 'button', onClick: () => {
+            selectedAsset = null
+            updateMediaChoice()
+          } }, 'Auswahl entfernen') : null,
+        ])
+      }
+      const updateChannel = guard(async () => {
+        const request = ++offerRequest
         const selectedId = channelSel.value
-        const paid = state.channels.find(c => c.id === selectedId)?.telegram_mode === 'paid'
+        const paid = isPaid()
+        selectedAsset = null
+        paidUnits = []
+        clear(offers).appendChild(h('option', { value: '' }, 'Angebote werden geladen …'))
         offerBox.hidden = !paid
         typeSel.disabled = paid
         if (paid) typeSel.value = 'image_single'
-        if (!paid) {paidUnits=[]; return}
-        clear(offers).appendChild(h('option',{value:''},'Angebote laden …'))
+        updateMediaChoice()
+        if (!paid) return
         const choices = await api.paidItems(selectedId)
-        if (selectedId !== channelSel.value) return
+        if (request !== offerRequest) return
         paidUnits = choices
-        clear(offers).appendChild(h('option',{value:''}, choices.length ? 'Bitte auswählen' : 'Keine freien bepreisten Angebote zugeordnet'))
-        choices.forEach((u,index) => offers.appendChild(h('option',{value:String(index)},`${u.title} · ${u.asset_ids.length} Medium/Medien · ⭐ ${u.stars}`)))
+        clear(offers).appendChild(h('option', { value: '' }, choices.length ? 'Automatische Auswahl' : 'Keine freien bepreisten Angebote zugeordnet'))
+        for (const unit of choices) {
+          offers.appendChild(h('option', { value: unit.id },
+            `${unit.title} · ${unit.asset_ids.length} Medium/Medien · ⭐ ${unit.stars}`))
+        }
       })
-      channelSel.addEventListener('change', updateOffers)
-      updateOffers()
+      channelSel.addEventListener('change', updateChannel)
+      typeSel.addEventListener('change', updateMediaChoice)
+      offers.addEventListener('change', updateMediaChoice)
+      updateChannel()
 
       const buildWhen = () => {
         const [hh, mm] = (timeInput.value || '18:00').split(':')
@@ -426,13 +510,17 @@ export default async function renderCalendar() {
       }
 
       const createManual = guard(async () => {
-        const paid = state.channels.find(c => c.id === channelSel.value)?.telegram_mode === 'paid'
-        const unit = paid && offers.value !== '' ? paidUnits[Number(offers.value)] : null
-        if (paid && !unit) {toast.error('Ein bepreistes Pay-Angebot auswählen.'); return}
+        const unit = isPaid() ? paidUnits.find(u => u.id === offers.value) : null
+        const assetIds = isText() ? [] : unit?.asset_ids || (selectedAsset ? [selectedAsset.id] : [])
+        if (!isText() && !assetIds.length) {
+          toast.error(isPaid() ? 'Bitte ein bepreistes Pay-Angebot auswählen.' : 'Bitte ein Medium aus der Bibliothek auswählen.')
+          return
+        }
         const post = await api.createPost({
           channel_id: channelSel.value,
-          type: unit ? (unit.asset_ids.length > 1 ? 'image_set' : 'image_single') : typeSel.value,
-          ...(unit ? {media_asset_ids:unit.asset_ids,media_set_id:unit.set_id || null} : {}),
+          type: assetIds.length > 1 ? 'image_set' : typeSel.value,
+          media_asset_ids: assetIds,
+          media_set_id: unit?.set_id || null,
           scheduled_at: buildWhen().toISOString(),
           body_text: textArea.value,
           status: 'draft',
@@ -445,18 +533,20 @@ export default async function renderCalendar() {
       const createAuto = guard(async () => {
         clear(autoBox).appendChild(spinner())
         append(autoBox, [' erzeuge …'])
-        const isText = typeSel.value === 'text_only'
+        const textOnly = isText()
+        const choiceId = textOnly ? null : isPaid() ? offers.value : selectedAsset?.id
         const dayIso = iso(day)
         const result = await api.planRange({
           channel_ids: [channelSel.value],
+          media_choice_id: choiceId || null,
           date_from: dayIso,
           date_to: dayIso,
-          image_posts_per_day: isText ? 0 : 1,
-          text_posts_per_day: isText ? 1 : 0,
+          image_posts_per_day: textOnly ? 0 : 1,
+          text_posts_per_day: textOnly ? 1 : 0,
           time_from: timeInput.value || '18:00',
           time_to: timeInput.value || '18:00',
           weekdays: [0, 1, 2, 3, 4, 5, 6],
-          tags_any: tagsInput.value.split(',').map((t) => t.trim()).filter(Boolean),
+          tags_any: choiceId || textOnly ? [] : tagsInput.value.split(',').map((t) => t.trim()).filter(Boolean),
           fill_gaps_only: false,
           respect_channel_interval: false,
           generate_text: true,
@@ -479,9 +569,9 @@ export default async function renderCalendar() {
           field('Art', typeSel),
         ),
         offerBox,
+        mediaField,
         field('Text (optional)', textArea),
-        field('Bild-Tags (optional)', tagsInput,
-          'Nur Bilder mit diesen Tags kommen für die automatische Erzeugung infrage.'),
+        tagsField,
         autoBox,
         h('div', { class: 'row', style: { marginTop: '10px' } },
           h('button', { class: 'primary', onClick: createAuto }, 'Automatisch erzeugen'),

@@ -11,13 +11,17 @@ def is_paid(channel):
     return channel.platform == 'telegram' and channel.telegram_mode == 'paid'
 
 
+def interval_days(channel):
+    return max(1, channel.telegram_interval_days or 1) if channel.platform == 'telegram' else 1
+
+
 def on_day(channel, day):
     if channel.platform != 'telegram':
         return True
     from zoneinfo import ZoneInfo
     created = getattr(channel, 'created_at', None)
     start = channel.telegram_start_date or (created.astimezone(ZoneInfo(channel.timezone or 'UTC')).date() if created else day)
-    return day >= start and (day - start).days % max(1, channel.telegram_interval_days or 1) == 0
+    return day >= start and (day - start).days % interval_days(channel) == 0
 
 
 async def spec(db, channel, asset_ids, set_id=None):
@@ -125,12 +129,21 @@ async def units(db, channel, policy, *, exclude=None, tags_any=None, prefer_avoi
         assets = [available[i] for i in ids]
         results.append({'assets': assets, 'set_id': set_id, 'title': title, **snapshot})
     random.shuffle(results)
-    results.sort(key=lambda u: (any(a.id in (prefer_avoid or set()) for a in u['assets']), any(a.scheduled_channel_ids for a in u['assets'])))
+    prefer_avoid = prefer_avoid or set()
+    results.sort(key=lambda u: (
+        -max(a.priority for a in u['assets']),
+        any(a.id in prefer_avoid for a in u['assets']),
+        any(a.scheduled_channel_ids for a in u['assets']),
+    ))
     return results
 
 
-async def pick(db, channel, policy, **kwargs):
+async def pick(db, channel, policy, *, choice_id=None, **kwargs):
     choices = await units(db, channel, policy, **kwargs)
+    if choice_id:
+        choices = [unit for unit in choices if unit['id'] == str(choice_id)]
+        if not choices:
+            return [], None, 'Das gewählte Pay-Angebot ist nicht mehr frei oder planbar.'
     if not choices:
         return [], None, 'Kein freies Pay-Angebot: bepreiste Medien oder Sets (2–10 Medien) ausdrücklich dem Pay-Kanal zuordnen.'
     unit = choices[0]

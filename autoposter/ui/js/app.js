@@ -3,12 +3,12 @@ import '/static/live-refresh.js?v=persona-hashtags-20261121-1'
 import { api } from './api.js?v=persona-hashtags-20261121-1'
 import { h, clear, append, toast } from './ui.js?v=persona-hashtags-20261121-1'
 
-import renderDashboard from './pages/dashboard.js?v=social-summary-20261122-1'
-import renderLibrary from './pages/library.js?v=qwen-edit-1'
+import renderDashboard from './pages/dashboard.js?v=media-priority-20261208-1'
+import renderLibrary from './pages/library.js?v=media-priority-20261208-2'
 import renderAssign from './pages/assign.js?v=persona-hashtags-20261121-1'
 import renderMatrix from './pages/matrix.js?v=persona-hashtags-20261121-1'
 import renderTopPostsX from './pages/top-posts-x.js?v=persona-hashtags-20261121-1'
-import renderCalendar from './pages/calendar.js?v=persona-hashtags-20261121-1'
+import renderCalendar from './pages/calendar.js?v=media-priority-20261208-1'
 import renderSettings from './pages/settings.js?v=persona-hashtags-20261121-1'
 
 

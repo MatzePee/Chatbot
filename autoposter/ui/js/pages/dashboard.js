@@ -45,6 +45,9 @@ export default async function renderDashboard() {
   // ------------------------------------------------------------ Reichweite
   const inv = h('div', { class: 'grid c3' })
   for (const e of data.inventory.channels) {
+    const interval = e.interval_days || 1
+    const rate = (e.consumption_per_day * interval).toLocaleString('de-DE', { maximumFractionDigits: 2 })
+    const cadence = interval > 1 ? `${rate} alle ${interval} Tage` : `${rate}/Tag`
     inv.appendChild(h('div', { class: 'card pad' },
       h('div', { class: 'row', style: { marginBottom: '8px' } },
         platformIcon(e.platform),
@@ -54,7 +57,7 @@ export default async function renderDashboard() {
       ),
       h('div', { class: 'row', style: { alignItems: 'baseline' } },
         h('span', { class: 'big num' }, e.available),
-        h('span', { class: 'hint' }, 'Bilder verfügbar'),
+        h('span', { class: 'hint' }, 'Medien verfügbar'),
       ),
       h('div', { class: 'row', style: { marginTop: '6px', fontSize: '12px' } },
         h('i', { class: 'led ' + e.traffic_light }),
@@ -64,7 +67,7 @@ export default async function renderDashboard() {
               e.empty_on ? h('span', { class: 'hint' }, ' · leer am ' + fmtDate(e.empty_on)) : null),
       ),
       h('div', { class: 'hint', style: { marginTop: '6px' } },
-        `${e.assigned_total} zugeordnet · ${e.used} verbraucht · ${e.scheduled} eingeplant · ${e.consumption_per_day}/Tag`),
+        `${e.assigned_total} zugeordnet · ${e.used} verbraucht · ${e.scheduled} eingeplant · ${cadence}`),
       e.shares_pool_with.length
         ? h('div', { style: { color: '#946000', fontSize: '11px', marginTop: '4px' } },
             `Teilt sich den Pool mit ${e.shares_pool_with.length} weiteren Kanälen`)
@@ -72,11 +75,11 @@ export default async function renderDashboard() {
     ))
   }
 
-  const invCard = card('Wie lange reicht der Bildvorrat?',
+  const invCard = card('Wie lange reicht der Medienvorrat?',
     data.inventory.channels.length ? inv : empty('Noch keine aktiven Kanäle.'),
     data.inventory.unassigned_assets > 0
       ? h('a', { href: '#/assign', class: 'warnbox', style: { marginTop: '12px', textDecoration: 'none' } },
-          `${data.inventory.unassigned_assets} Bilder sind keinem Kanal zugeordnet und liegen ungenutzt. Jetzt zuordnen →`)
+          `${data.inventory.unassigned_assets} Medien sind keinem Kanal zugeordnet. Jetzt zuordnen →`)
       : null,
   )
   page.appendChild(invCard)

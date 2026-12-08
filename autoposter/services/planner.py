@@ -279,8 +279,8 @@ async def pick_assets(
 ) -> Tuple[List[MediaAsset], str]:
     """Wählt Bilder ausschließlich aus dem manuell zugeordneten Pool des Kanals.
 
-    Die zulässigen Kandidaten werden zufällig gemischt. Bilder ohne offene
-    Planung auf anderen Kanälen und ohne Auswahl in diesem Lauf haben Vorrang.
+    Die zulässigen Kandidaten mit höherer Medienpriorität kommen zuerst.
+    Bei gleicher Priorität werden noch nicht verplante Kandidaten bevorzugt.
     tags_any grenzt zusätzlich ein, aus welchem Teil des Vorrats gezogen wird.
 
     keep_set_order gilt für Kanäle, die Sets einzeln posten: Aus einem Set kommt
@@ -355,8 +355,11 @@ async def pick_assets(
     random.shuffle(candidates)
     # Stable sorting keeps each preference tier random while allowing reuse
     # across channels when the assigned pool has no unplanned alternative.
-    candidates.sort(key=lambda asset: (asset.id in prefer_avoid,
-                    bool(asset.scheduled_channel_ids or [])))
+    candidates.sort(key=lambda asset: (
+        -asset.priority,
+        asset.id in prefer_avoid,
+        bool(asset.scheduled_channel_ids),
+    ))
     return candidates[:count], ""
 
 
@@ -1149,9 +1152,15 @@ async def plan_range(
                 assets: List[MediaAsset] = []
                 set_id: Optional[uuid.UUID] = None
                 if kind == "image":
-                    if telegram_paid.is_paid(channel):
+                    if request.media_choice_id and not telegram_paid.is_paid(channel):
+                        asset = await db.get(MediaAsset, request.media_choice_id)
+                        reason = assignment.check_manual_media(asset, channel)
+                        if reason is None:
+                            assets = [asset]
+                    elif telegram_paid.is_paid(channel):
                         assets, set_id, reason = await telegram_paid.pick(db, channel, policy,
-                            exclude=used_in_run, tags_any=request.tags_any, prefer_avoid=used_across_channels)
+                            exclude=used_in_run, tags_any=request.tags_any, prefer_avoid=used_across_channels,
+                            choice_id=request.media_choice_id)
                     else:
                         assets, reason = await pick_assets(
                             db, channel, policy, count=1,
@@ -1171,9 +1180,8 @@ async def plan_range(
                         runs.step(run, f"{channel.display_name}: kein Bild verfügbar")
                         runs.note(run, f"{slot.astimezone(tz):%d.%m. %H:%M}: {reason}")
                         continue
-                    # Gehört das Bild zu einem Set, wandert das ganze Set in
-                    # diesen einen Post – genau dafür sind Sets da.
-                    if not telegram_paid.is_paid(channel):
+                    # Automatisch gewählte Bilder können zu einem Set ergänzt werden.
+                    if not request.media_choice_id and not telegram_paid.is_paid(channel):
                         set_id, assets = await expand_to_set(
                             db, channel, policy, assets[0], exclude=used_in_run
                         )

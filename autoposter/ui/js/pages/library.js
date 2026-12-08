@@ -8,6 +8,9 @@ import {
   mediaPreview, mediaTile, openMediaEditor, instagramCropWarning, LIFECYCLE, LIFECYCLE_ORDER, fmtDate, fmtDateTime, fmtBytes, debounce, attachPreview,
 } from '../ui.js?v=persona-hashtags-20261121-1'
 
+const PRIORITY_OPTIONS = [[-1, 'Niedrig'], [0, 'Normal'], [1, 'Hoch']]
+const PRIORITY_SORTS = ['priority_desc', 'priority_asc']
+
 export default async function renderLibrary({ query }) {
   const [channels, views, tagList] = await Promise.all([api.channels(), api.views(), api.tags()])
 
@@ -28,10 +31,12 @@ export default async function renderLibrary({ query }) {
   const bulkBar = h('div', { class: 'row', style: { display: 'none', padding: '8px 20px', background: 'rgba(99,102,241,.12)', borderBottom: '1px solid var(--line)' } })
   const sideCounts = h('div')
   let viewMode = 'grid'
+  let loadVersion = 0
 
   // ------------------------------------------------------------ Laden
   function effectiveQuery(cursor) {
-    const q = { ...state.q, limit: Math.max(state.q.limit, state.items.length), cursor: cursor || null }
+    const limit = cursor ? state.q.limit : Math.min(500, Math.max(state.q.limit, state.items.length))
+    const q = { ...state.q, limit, cursor: cursor || null }
     if (state.hideConsumed && (!q.lifecycle || !q.lifecycle.length)) {
       q.lifecycle = ['new', 'assigned', 'scheduled', 'partially_used']
     }
@@ -39,10 +44,17 @@ export default async function renderLibrary({ query }) {
   }
 
   async function load(append_ = false) {
-    const res = await api.searchMedia(effectiveQuery(append_ ? state.cursor : null))
-    state.items = append_ ? state.items.concat(res.items) : res.items
-    state.cursor = res.next_cursor
-    draw()
+    const version = ++loadVersion
+    moreBtn.disabled = true
+    try {
+      const res = await api.searchMedia(effectiveQuery(append_ ? state.cursor : null))
+      if (version !== loadVersion) return
+      state.items = append_ ? state.items.concat(res.items) : res.items
+      state.cursor = res.next_cursor
+      draw()
+    } finally {
+      if (version === loadVersion) moreBtn.disabled = false
+    }
   }
 
   async function refreshCounts() {
@@ -162,8 +174,8 @@ export default async function renderLibrary({ query }) {
         if (!bySet.has(setId)) bySet.set(setId, [])
         bySet.get(setId).push(asset)
       }
-      // Ist bereits auf ein Set gefiltert, wäre ein Stapel sinnlos.
-      const stacking = !state.q.set_id
+      // Bei Prioritätssortierung bestimmt jedes Medium seine eigene Position.
+      const stacking = !state.q.set_id && !PRIORITY_SORTS.includes(state.q.sort)
       const done = new Set()
 
       for (const asset of state.items) {
@@ -205,6 +217,7 @@ export default async function renderLibrary({ query }) {
       h('td', {}, h('span', { class: 'row', style: { gap: '8px' } },
         h('img', { src: a.thumb_url, alt: '',title:instagramCropWarning(a,channels)?'⚠ Instagram-Bildformat passt nicht – Bild bearbeiten':'Bild bearbeiten',onClick:guard(async e=>{e.stopPropagation();await openMediaEditor(a,{platform:instagramCropWarning(a,channels)?'instagram':null,onSaved:()=>load(true)})}), style: { width: '32px', height: '32px', objectFit: 'cover', borderRadius: '5px',outline:instagramCropWarning(a,channels)?'3px solid #dc2626':'' } }),instagramCropWarning(a,channels)?h('span',{role:'img','aria-label':'Achtung: Instagram-Bildformat passt nicht',style:{color:'#b91c1c'}},'⚠'):null,
         a.filename)),
+      h('td', {}, PRIORITY_OPTIONS.find(([value]) => value === (a.priority ?? 0))?.[1]),
       h('td', { style: { color: LIFECYCLE[a.lifecycle].color } }, LIFECYCLE[a.lifecycle].label),
       h('td', { class: 'hint' }, a.assigned_channel_ids.map((id) => {
         const c = channels.find((x) => x.id === id); return c ? c.display_name : '?'
@@ -214,7 +227,7 @@ export default async function renderLibrary({ query }) {
       h('td', { class: 'hint' }, (a.tags || []).join(', ')),
     ))
     return h('table', {},
-      h('thead', {}, h('tr', {}, ...['Datei', 'Lebenszyklus', 'Kanäle', 'Verwendungen', 'Zuletzt', 'Tags'].map((t) => h('th', {}, t)))),
+      h('thead', {}, h('tr', {}, ...['Datei', 'Prio', 'Lebenszyklus', 'Kanäle', 'Verwendungen', 'Zuletzt', 'Tags'].map((t) => h('th', {}, t)))),
       h('tbody', {}, ...rows),
     )
   }
@@ -302,7 +315,7 @@ export default async function renderLibrary({ query }) {
     // Keep the current search order even when edits change filter membership.
     const ids = state.items.map((asset) => asset.id)
     let d = await api.mediaDetail(id)
-    let dialog, tags, nsfw, stars, saveStatus, saved, timer
+    let dialog, tags, nsfw, stars, priority, saveStatus, saved, timer
     let queue = Promise.resolve()
     let busy = false
     let removed = false
@@ -311,6 +324,7 @@ export default async function renderLibrary({ query }) {
       tags: tags.value.split(',').map((tag) => tag.trim()).filter(Boolean),
       nsfw_level: nsfw.value,
       telegram_price_stars: stars.value ? Number(stars.value) : null,
+      priority: Number(priority.value),
     })
     const saveNow = () => {
       clearTimeout(timer)
@@ -412,13 +426,16 @@ export default async function renderLibrary({ query }) {
       }
     }
     function buildDetail(close) {
-      tags = h('input', { value: (d.tags || []).join(', ') })
+      tags = h('input', { 'aria-label': 'Tags (kommagetrennt)', value: (d.tags || []).join(', ') })
       stars = h('input', {type:'number',min:1,max:25000,step:1,value:d.telegram_price_stars || '',placeholder:'Kein Pay-Angebot'})
-      nsfw = h('select', {},
+      priority = h('select', { 'aria-label': 'Planungspriorität' },
+        ...PRIORITY_OPTIONS.map(([value, label]) =>
+          h('option', { value, selected: value === (d.priority ?? 0) }, label)))
+      nsfw = h('select', { 'aria-label': 'Bildkategorie' },
         ...['sfw', 'explicit'].map((v) => h('option', { value: v, selected: v === (d.nsfw_level === 'suggestive' ? 'explicit' : d.nsfw_level) }, v === 'sfw' ? 'SFW' : 'Explizit')))
 
       saved = JSON.stringify(values())
-      saveStatus = h('span', { class: 'hint', role: 'status', 'aria-live': 'polite' }, 'Änderungen werden automatisch gespeichert')
+      saveStatus = h('span', { class: 'hint', role: 'status', 'aria-label': 'Speicherstatus', 'aria-live': 'polite' }, 'Änderungen werden automatisch gespeichert')
       tags.addEventListener('input', () => {
         clearTimeout(timer)
         saveStatus.textContent = 'Änderungen werden gespeichert …'
@@ -427,6 +444,7 @@ export default async function renderLibrary({ query }) {
       tags.addEventListener('change', () => { saveNow().catch(saveError) })
       nsfw.addEventListener('change', () => { saveNow().catch(saveError) })
       stars.addEventListener('change', () => { saveNow().catch(saveError) })
+      priority.addEventListener('change', () => { saveNow().catch(saveError) })
 
       const history = d.history.length
         ? h('div', { class: 'col' }, ...d.history.map((e) => {
@@ -490,6 +508,7 @@ export default async function renderLibrary({ query }) {
               `${d.image_crops?.variants?.all?.width || d.width}×${d.image_crops?.variants?.all?.height || d.height} · ${fmtBytes(d.bytes)} · ${d.mime}` + (d.image_crops?.variants?.instagram ? ` · Instagram: ${d.image_crops.variants.instagram.width}×${d.image_crops.variants.instagram.height}` : '')),
             field('Tags (kommagetrennt)', tags),
             field('Bildkategorie', nsfw),
+            field('Planungspriorität', priority, 'Beim automatischen Planen kommen verfügbare Medien mit hoher Priorität zuerst.'),
             field('Telegram-Einzelpreis in Sternen', stars, 'Leer = nicht einzeln im Pay-Kanal planbar. Setpreise werden separat am Set festgelegt.'),
             d.ai_description ? field('KI-Beschreibung', h('p', { class: 'hint', style: { margin: 0 } }, d.ai_description)) : null,
             h('div', { class: 'row' },
@@ -588,13 +607,14 @@ export default async function renderLibrary({ query }) {
   const searchInput = h('input', { placeholder: 'Suchen …', value: state.q.q || '' })
   searchInput.addEventListener('input', debounce(() => { state.q.q = searchInput.value; load() }, 400))
 
-  const sortSelect = h('select', { style: { width: '170px' } },
+  const sortSelect = h('select', { 'aria-label': 'Sortierreihenfolge', style: { width: '170px' } },
     ...[
       ['created_desc', 'Neueste zuerst'], ['created_asc', 'Älteste zuerst'],
       ['used_asc', 'Am längsten ungenutzt'], ['usage_asc', 'Am wenigsten genutzt'],
       ['usage_desc', 'Am meisten genutzt'], ['filename', 'Dateiname'],
+      ['priority_desc', 'Hohe Prio zuerst'], ['priority_asc', 'Niedrige Prio zuerst'],
     ].map(([v, l]) => h('option', { value: v }, l)))
-  sortSelect.addEventListener('change', () => { state.q.sort = sortSelect.value; load() })
+  sortSelect.addEventListener('change', guard(() => { state.q.sort = sortSelect.value; return load() }))
 
   const hideBtn = h('button', { class: 'primary' }, 'Verbrauchte ausblenden')
   hideBtn.addEventListener('click', () => {
@@ -613,6 +633,13 @@ export default async function renderLibrary({ query }) {
   const priceFilter = h('select', {'aria-label':'Telegram-Preisfilter'},
     h('option',{value:''},'Alle Einzelbilder und Videos'), h('option',{value:'yes'},'Mit Telegram-Einzelpreis'), h('option',{value:'no'},'Ohne Telegram-Einzelpreis'))
   priceFilter.addEventListener('change', () => {state.q.has_telegram_price = priceFilter.value === '' ? null : priceFilter.value === 'yes'; load()})
+  const priorityFilter = h('select', { id: 'library-priority-filter' },
+    h('option', { value: '' }, 'Alle Prioritäten'),
+    ...PRIORITY_OPTIONS.map(([value, label]) => h('option', { value }, label)))
+  priorityFilter.addEventListener('change', guard(() => {
+    state.q.priority = priorityFilter.value === '' ? null : Number(priorityFilter.value)
+    return load()
+  }))
   const tagSelect = h('select', {},
     h('option', { value: '' }, 'Alle Tags'),
     ...tagList.map((t) => h('option', { value: t.tag }, `${t.tag} (${t.count})`)))
@@ -623,7 +650,13 @@ export default async function renderLibrary({ query }) {
 
   const viewButtons = h('div', {}, ...views.map((v) => h('button', {
     class: 'ghost', style: { width: '100%', justifyContent: 'flex-start', border: 'none' },
-    onClick: () => { state.q = { limit: 120, sort: 'created_desc', ...v.query }; state.hideConsumed = false; load() },
+    onClick: () => {
+      state.q = { limit: 120, sort: 'created_desc', ...v.query }
+      state.hideConsumed = false
+      priorityFilter.value = state.q.priority ?? ''
+      sortSelect.value = state.q.sort
+      load()
+    },
   }, '★ ' + v.name)))
 
   const channelFilters = h('div', {}, ...channels.map((c) => h('div', { style: { marginBottom: '6px' } },
@@ -645,6 +678,7 @@ export default async function renderLibrary({ query }) {
     h('label', { class: 'lbl', style: { marginTop: '14px' } }, 'Sets'), sideSets,
     h('label', { class: 'lbl', style: { marginTop: '14px' } }, 'Gespeicherte Ansichten'), viewButtons,
     h('label', { class: 'lbl', style: { marginTop: '14px' } }, 'Kanal-Filter'), channelFilters,
+    h('label', { class: 'lbl', htmlFor: 'library-priority-filter', style: { marginTop: '14px' } }, 'Prio'), priorityFilter,
     h('label', { class: 'lbl', style: { marginTop: '14px' } }, 'Tags'), tagSelect,
     h('label',{class:'lbl',style:{marginTop:'14px'}},'Telegram-Sternepreis'), priceFilter,
   )
@@ -683,10 +717,11 @@ export default async function renderLibrary({ query }) {
   const livePage = h('div', { class: 'library-layout' }, content)
   livePage.refresh = async () => {
     if (state.selected.size) return false
+    const version = loadVersion
     const wanted = state.items.length, q = { ...effectiveQuery(), limit: 120 }
     let res = await api.searchMedia(q), items = [...res.items]
     while (res.next_cursor && items.length < wanted) { res = await api.searchMedia({ ...q, cursor: res.next_cursor }); items.push(...res.items) }
-    if (window.CreatorStudioLive.busy() || state.selected.size) return false
+    if (version !== loadVersion || window.CreatorStudioLive.busy() || state.selected.size) return false
     state.items = items; state.cursor = res.next_cursor; draw()
     await Promise.all([refreshCounts(), refreshSets()])
   }

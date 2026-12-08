@@ -361,6 +361,7 @@ class MediaOut(ORMModel):
     height: int
     bytes: int
     mime: str
+    priority: int = 0
     nsfw_level: str
     tags: List[str]
     caption_hint: str
@@ -385,6 +386,7 @@ class MediaOut(ORMModel):
 
 
 class MediaUpdate(BaseModel):
+    priority: int = Field(default=0, strict=True, ge=-1, le=1)
     telegram_price_stars: Optional[int] = Field(default=None, strict=True, ge=1, le=25000)
     tags: Optional[List[str]] = None
     caption_hint: Optional[str] = None
@@ -405,6 +407,7 @@ class MediaQuery(BaseModel):
     """Alle Filterachsen der Bibliothek."""
 
     q: Optional[str] = None
+    priority: Optional[int] = Field(default=None, strict=True, ge=-1, le=1)
     lifecycle: List[str] = []
     tags_any: List[str] = []
     tags_all: List[str] = []
@@ -676,6 +679,8 @@ class PlanFillResult(BaseModel):
 class PlanRangeRequest(BaseModel):
     respect_channel_interval: bool = True
     channel_ids: List[uuid.UUID] = []
+    #: Einzelmedium oder Telegram-Pay-Angebot für einen einzelnen Kalenderpost.
+    media_choice_id: Optional[uuid.UUID] = None
     date_from: date
     date_to: date
     #: Wie viele Posts je Tag und Typ entstehen sollen (X: Bild und Text).
@@ -753,6 +758,7 @@ class ChannelInventory(BaseModel):
     available: int
     used: int
     scheduled: int
+    interval_days: int = 1
     consumption_per_day: float
     days_left: Optional[float]
     empty_on: Optional[datetime]

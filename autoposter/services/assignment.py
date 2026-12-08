@@ -50,6 +50,12 @@ def check_compatibility(asset: MediaAsset, channel: Channel) -> Optional[str]:
     return None
 
 
+def check_manual_media(asset: Optional[MediaAsset], channel: Channel) -> Optional[str]:
+    if asset is None or asset.status != MediaStatus.ready.value:
+        return "Das gewählte Medium ist nicht verfügbar."
+    return check_compatibility(asset, channel)
+
+
 async def _load_channels(db: AsyncSession, ids: Sequence[uuid.UUID]) -> Dict[uuid.UUID, Channel]:
     rows = (await db.execute(select(Channel).where(Channel.id.in_(list(ids))))).scalars().all()
     return {c.id: c for c in rows}

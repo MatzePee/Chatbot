@@ -36,6 +36,9 @@ def encode_cursor(asset: MediaAsset, sort: str) -> str:
         payload["v"] = asset.last_used_at.isoformat() if asset.last_used_at else None
     elif sort in ("usage_desc", "usage_asc"):
         payload["v"] = asset.usage_count
+    elif sort in ("priority_desc", "priority_asc"):
+        payload["v"] = asset.priority
+        payload["created_at"] = asset.created_at.isoformat()
     else:
         payload["v"] = asset.created_at.isoformat()
     return base64.urlsafe_b64encode(json.dumps(payload).encode()).decode()
@@ -76,6 +79,8 @@ def build_query(q: MediaQuery) -> Select:
         conditions.append(MediaAsset.lifecycle.in_(q.lifecycle))
     if q.nsfw_level:
         conditions.append(MediaAsset.nsfw_level.in_(q.nsfw_level))
+    if q.priority is not None:
+        conditions.append(MediaAsset.priority == q.priority)
 
     if q.q:
         needle = f"%{q.q.lower()}%"
@@ -140,6 +145,8 @@ def apply_sort(stmt: Select, sort: str) -> Select:
         "used_asc": (MediaAsset.last_used_at.asc().nullsfirst(), MediaAsset.id.asc()),
         "usage_desc": (MediaAsset.usage_count.desc(), MediaAsset.id.desc()),
         "usage_asc": (MediaAsset.usage_count.asc(), MediaAsset.id.asc()),
+        "priority_desc": (MediaAsset.priority.desc(), MediaAsset.created_at.desc(), MediaAsset.id.desc()),
+        "priority_asc": (MediaAsset.priority.asc(), MediaAsset.created_at.desc(), MediaAsset.id.desc()),
         "filename": (MediaAsset.filename.asc(), MediaAsset.id.asc()),
     }
     return stmt.order_by(*mapping.get(sort, mapping["created_desc"]))
@@ -149,7 +156,7 @@ def apply_cursor(stmt: Select, q: MediaQuery) -> Select:
     if not q.cursor:
         return stmt
     payload = decode_cursor(q.cursor)
-    if not payload:
+    if not isinstance(payload, dict):
         return stmt
     value = payload.get("v")
     if q.sort == "created_desc" and value:
@@ -160,6 +167,19 @@ def apply_cursor(stmt: Select, q: MediaQuery) -> Select:
         stmt = stmt.where(MediaAsset.usage_count <= int(value))
     elif q.sort == "usage_asc" and value is not None:
         stmt = stmt.where(MediaAsset.usage_count >= int(value))
+    elif q.sort in ("priority_desc", "priority_asc") and payload.get("s") == q.sort:
+        try:
+            priority = int(value)
+            created_at = datetime.fromisoformat(payload["created_at"])
+            asset_id = uuid.UUID(str(payload["id"]))
+        except (KeyError, TypeError, ValueError):
+            return stmt
+        next_priority = MediaAsset.priority < priority if q.sort == "priority_desc" else MediaAsset.priority > priority
+        stmt = stmt.where(or_(
+            next_priority,
+            and_(MediaAsset.priority == priority, MediaAsset.created_at < created_at),
+            and_(MediaAsset.priority == priority, MediaAsset.created_at == created_at, MediaAsset.id < asset_id),
+        ))
     elif q.sort in ("used_desc", "used_asc") and value:
         moment = datetime.fromisoformat(value)
         stmt = stmt.where(
@@ -174,12 +194,13 @@ async def search(db: AsyncSession, q: MediaQuery) -> Tuple[List[MediaAsset], Opt
     if q.similar_to:
         return await _search_similar(db, q)
 
-    stmt = apply_cursor(apply_sort(build_query(q), q.sort), q).limit(min(q.limit, 500) + 1)
+    limit = max(0, min(q.limit, 500))
+    stmt = apply_cursor(apply_sort(build_query(q), q.sort), q).limit(limit + 1)
     rows = list((await db.execute(stmt)).scalars().all())
     next_cursor = None
-    if len(rows) > q.limit:
-        rows = rows[: q.limit]
-        next_cursor = encode_cursor(rows[-1], q.sort)
+    if len(rows) > limit:
+        rows = rows[:limit]
+        next_cursor = encode_cursor(rows[-1], q.sort) if rows else None
     return rows, next_cursor
 
 

@@ -465,6 +465,7 @@ class MediaAsset(Base, CharacterOwned, TimestampMixin):
     height: Mapped[int] = mapped_column(Integer, default=0)
     bytes: Mapped[int] = mapped_column(Integer, default=0)
     mime: Mapped[str] = mapped_column(String(60), default="image/jpeg")
+    priority: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     exif_stripped: Mapped[bool] = mapped_column(Boolean, default=False)
     nsfw_level: Mapped[str] = mapped_column(String(20), default=NsfwLevel.sfw.value, index=True)
     tags: Mapped[List[str]] = mapped_column(StrArray, default=list)
