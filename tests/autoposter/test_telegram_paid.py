@@ -89,6 +89,16 @@ async def test_pay_inventory_estimates_calendar_days(db):
 def test_additive_schema_preserves_existing_rows_and_is_idempotent():
     import sqlite3
     with sqlite3.connect(':memory:') as conn:
-        conn.executescript("CREATE TABLE channel(id TEXT); INSERT INTO channel VALUES('old'); CREATE TABLE post(id TEXT);")
-        upgrade_sqlite(conn);upgrade_sqlite(conn)
-        assert conn.execute('SELECT id,telegram_mode,telegram_interval_days FROM channel').fetchone()==('old','free',1)
+        conn.executescript("""
+            CREATE TABLE channel(id TEXT);
+            INSERT INTO channel VALUES('old');
+            CREATE TABLE post(id TEXT);
+            CREATE TABLE media_asset(id TEXT);
+            INSERT INTO media_asset VALUES('existing');
+        """)
+        upgrade_sqlite(conn)
+        assert conn.execute('SELECT id,priority FROM media_asset').fetchone() == ('existing', 0)
+        conn.execute("UPDATE media_asset SET priority=1 WHERE id='existing'")
+        upgrade_sqlite(conn)
+        assert conn.execute('SELECT id,priority FROM media_asset').fetchone() == ('existing', 1)
+        assert conn.execute('SELECT id,telegram_mode,telegram_interval_days FROM channel').fetchone() == ('old','free',1)

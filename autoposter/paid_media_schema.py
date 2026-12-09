@@ -1,4 +1,4 @@
-"""Additive Telegram paid-media fields for existing character databases."""
+"""Additive AutoPost fields for existing character databases."""
 from sqlalchemy import inspect
 
 COLUMNS = {
@@ -10,7 +10,10 @@ COLUMNS = {
         'telegram_interval_days': 'INTEGER NOT NULL DEFAULT 1',
         'telegram_start_date': 'DATE',
     },
-    'media_asset': {'telegram_price_stars': 'INTEGER'},
+    'media_asset': {
+        'telegram_price_stars': 'INTEGER',
+        'priority': 'INTEGER NOT NULL DEFAULT 0',
+    },
     'media_set': {'telegram_price_stars': 'INTEGER'},
     'post': {'price_stars': 'INTEGER'},
 }
