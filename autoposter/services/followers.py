@@ -28,6 +28,9 @@ def account_binding(channel, cred, platform):
     if not cred or cred.platform != platform:
         return None
     if platform == 'x':
+        meta = cred.raw_meta or {}
+        if meta.get('provider') == 'upload_post':
+            return str(meta['x_account_id']) if (channel.last_verified_at and meta.get('x_account_id') and cred.external_user_id and x_account_matches(channel, channel.verified_account) and meta.get('destination') == channel.handle) else None
         if channel.verified_account and not x_account_matches(channel, channel.verified_account):
             return None
         return cred.external_user_id
@@ -145,7 +148,7 @@ async def collect(db, now=None, *, daily_only=False, platform='x', force=False):
             elif platform == 'telegram':
                 from autoposter.adapters.telegram import TelegramAdapter
                 count = await TelegramAdapter().fetch_members(cred)
-            elif platform == 'instagram':
+            elif platform == 'instagram' or (platform == 'x' and (getattr(cred, 'raw_meta', {}) or {}).get('provider') == 'upload_post'):
                 from autoposter.adapters.upload_post import fetch_followers
                 count = await fetch_followers(cred, channel)
             else:

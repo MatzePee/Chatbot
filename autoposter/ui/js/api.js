@@ -62,6 +62,7 @@ const qs = (params) => {
 export const api = {
   saveImageCrop: (id, data) => request('/media/' + id + '/crop', {method:'PUT',body:JSON.stringify(data)}),
   uploadPostSettings: id => get('/channels/' + id + '/upload-post'),
+  enableUploadPost: id => post('/channels/' + id + '/upload-post/enable'),
   saveUploadPost: (id, data) => request('/channels/' + id + '/upload-post', {method:'PUT',body:JSON.stringify(data)}),
   uploadPostProfiles: id => post('/channels/' + id + '/upload-post/profiles'),
   bufferSettings: id => get('/channels/' + id + '/buffer'),

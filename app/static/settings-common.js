@@ -1,20 +1,99 @@
 import { commonOverview, systemOverview } from '/autoposter/js/pages/settings.js?v=settings-structure-20261120-2'
 import { api } from '/autoposter/js/api.js'
+const providerChoice = document.querySelector('[name="llm_provider"]')
+if (providerChoice) {
+  const providers = [...document.querySelectorAll('[data-llm-provider]')].map(panel => {
+    const provider = panel.dataset.llmProvider
+    const base = panel.hasAttribute('data-legacy-llm')
+      ? '/api/v1/settings/openrouter'
+      : '/settings/shared/ai/' + provider
+    const selects = [...panel.querySelectorAll('[data-model]')]
+    const refresh = panel.querySelector('[data-load-models]')
+    const test = panel.querySelector('[data-test-llm]')
+    const free = panel.querySelector('[data-free-models]')
+    const status = panel.querySelector('[data-catalog-status]')
+    const testStatus = panel.querySelector('[data-test-status]')
+    let models = []
+
+    function paint() {
+      for (const select of selects) {
+        const selected = select.selectedOptions[0]
+        const current = select.value
+        const options = models.filter(model => (
+          (!select.hasAttribute('data-model-vision') || model.vision) &&
+          (!free?.checked || model.free)
+        ))
+        select.replaceChildren(select.options[0])
+        if (current && !options.some(model => model.id === current)) select.add(selected)
+        for (const model of options) {
+          const label = model.name === model.id ? model.id : model.name + ' (' + model.id + ')'
+          select.add(new Option(label, model.id))
+        }
+        select.value = current
+      }
+    }
+
+    async function load(refreshCatalog = false) {
+      if (refresh.disabled || (models.length && !refreshCatalog)) return
+      refresh.disabled = true
+      status.textContent = 'Modellliste wird geladen …'
+      try {
+        const response = await fetch(base + '/models?refresh=' + refreshCatalog)
+        if (!response.ok) throw new Error()
+        const catalog = await response.json()
+        if (catalog.error) throw new Error(catalog.error)
+        models = catalog.models
+        paint()
+        status.textContent = models.length ? '' : 'Keine Modelle verfügbar.'
+      } catch (error) {
+        status.textContent = error.message || 'Modellliste konnte nicht geladen werden.'
+      } finally {
+        refresh.disabled = false
+      }
+    }
+
+    refresh.addEventListener('click', () => load(true))
+    free?.addEventListener('change', paint)
+    test.addEventListener('click', async () => {
+      const model = panel.querySelector('[name="' + provider + '_model_text"]').value || selects[0].value
+      if (!model) {
+        testStatus.textContent = 'Bitte ein Text- oder Chat-Modell auswählen.'
+        return
+      }
+      test.disabled = true
+      testStatus.textContent = 'Verbindung wird geprüft …'
+      try {
+        const response = await fetch(base + '/test', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ model }),
+        })
+        if (!response.ok) throw new Error()
+        testStatus.textContent = (await response.json()).message
+      } catch {
+        testStatus.textContent = 'Verbindungstest fehlgeschlagen.'
+      } finally {
+        test.disabled = false
+      }
+    })
+    return { provider, panel, load }
+  })
+
+  function showProvider() {
+    for (const entry of providers) {
+      entry.panel.hidden = entry.provider !== providerChoice.value
+      if (!entry.panel.hidden) entry.load()
+    }
+  }
+
+  providerChoice.addEventListener('change', showProvider)
+  showProvider()
+}
+
 const root = document.getElementById('ai-overview')
 if (root) {
   try { root.appendChild(await commonOverview()) }
   catch { root.textContent = 'Kostenübersicht derzeit nicht verfügbar.' }
-  const status = document.createElement('p')
-  const free = document.createElement('input'); free.type = 'checkbox'; free.id = 'ai-free-models'
-  const label = document.createElement('label'); label.append(free, 'Nur kostenlose Modelle anzeigen')
-  let models = []
-  const paint = () => { status.textContent = models.filter(m => !free.checked || m.free).map(m => m.id).join(' · ') }
-  free.addEventListener('change', paint)
-  const refresh = document.createElement('button'); refresh.type = 'button'; refresh.textContent = 'Modellliste aktualisieren'
-  refresh.onclick = async () => { try { const r = await api.openrouterModels(true); models = r.models || []; paint() } catch { status.textContent = 'Modellliste nicht verfügbar.' } }
-  const test = document.createElement('button'); test.type = 'button'; test.textContent = 'Verbindung testen'
-  test.onclick = async () => { try { const r = await api.openrouterTest(document.querySelector('[name=openrouter_model_text]').value); status.textContent = r.message } catch { status.textContent = 'Verbindungstest fehlgeschlagen.' } }
-  root.append(label, refresh, test, status)
 }
 
 const system = document.getElementById('system-overview')

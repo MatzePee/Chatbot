@@ -90,6 +90,16 @@ CREATE TABLE IF NOT EXISTS settings (
     value TEXT
 );
 
+CREATE TABLE IF NOT EXISTS fanvue_comment_replies (
+    account_uuid TEXT NOT NULL,
+    comment_uuid TEXT NOT NULL,
+    post_uuid    TEXT NOT NULL,
+    text         TEXT NOT NULL,
+    status       TEXT NOT NULL,
+    created_at   REAL NOT NULL,
+    PRIMARY KEY (account_uuid, comment_uuid)
+);
+
 -- OAuth-Tokens (einzeiliger Store, id=1)
 CREATE TABLE IF NOT EXISTS tokens (
     id             INTEGER PRIMARY KEY CHECK (id = 1),
@@ -848,6 +858,45 @@ def all_settings() -> dict[str, Any]:
         elif key in result:
             result[key] = get_setting(key, DEFAULT_SETTINGS.get(key))
     return result
+
+
+def fanvue_comment_reply_ids(account_uuid: str, comment_uuids: list[str]) -> set[str]:
+    placeholders = ','.join('?' for _ in comment_uuids)
+    with _lock:
+        rows = get_conn().execute(
+            f'SELECT comment_uuid FROM fanvue_comment_replies WHERE account_uuid=? '
+            f'AND comment_uuid IN ({placeholders})', (account_uuid, *comment_uuids),
+        ).fetchall()
+    return {row['comment_uuid'] for row in rows}
+
+
+def claim_fanvue_comment_reply(account_uuid: str, comment_uuid: str,
+                               post_uuid: str, text: str) -> bool:
+    with _lock, get_conn() as conn:
+        result = conn.execute(
+            'INSERT INTO fanvue_comment_replies VALUES (?, ?, ?, ?, ?, ?) '
+            'ON CONFLICT(account_uuid, comment_uuid) DO NOTHING',
+            (account_uuid, comment_uuid, post_uuid, text, 'unconfirmed', time.time()),
+        )
+        return result.rowcount == 1
+
+
+def finish_fanvue_comment_reply(account_uuid: str, comment_uuid: str, status: str | None) -> None:
+    with _lock, get_conn() as conn:
+        if status is None:
+            conn.execute('DELETE FROM fanvue_comment_replies WHERE account_uuid=? AND comment_uuid=?',
+                         (account_uuid, comment_uuid))
+        else:
+            conn.execute('UPDATE fanvue_comment_replies SET status=? WHERE account_uuid=? AND comment_uuid=?',
+                         (status, account_uuid, comment_uuid))
+
+
+def list_fanvue_comment_replies(account_uuid: str) -> list[sqlite3.Row]:
+    with _lock:
+        return get_conn().execute(
+            "SELECT * FROM fanvue_comment_replies WHERE account_uuid=? AND status <> 'skipped' "
+            'ORDER BY created_at DESC LIMIT 50', (account_uuid,),
+        ).fetchall()
 
 
 # ------------------------------------------------------------------ Token API

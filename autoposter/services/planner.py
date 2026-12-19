@@ -719,10 +719,10 @@ async def preflight(db: AsyncSession, post: Post) -> List[Dict[str, str]]:
     if not channel:
         return [{"level": "error", "code": "no_channel", "message": "Kanal fehlt"}]
 
-    if channel.platform == "instagram":
-        from autoposter.services import credentials
-        if not credentials.is_connected(channel):
-            issues.append({"level": "error", "code": "buffer_setup", "message": "Buffer-Konto und Webspace zuerst in den Kanal-Einstellungen testen."})
+    from autoposter.services import upload_post
+    uses_delivery = await upload_post.uses_delivery(db, channel)
+    if uses_delivery and not (channel.credential_id and channel.last_verified_at):
+        issues.append({"level": "error", "code": "buffer_setup", "message": "Zugang und Zielkonto zuerst in den Kanal-Einstellungen testen."})
     paid_issue = await telegram_paid.validate(db, channel, post)
     if paid_issue:
         issues.append({'level': 'error', 'code': 'telegram_paid', 'message': paid_issue})
@@ -751,6 +751,11 @@ async def preflight(db: AsyncSession, post: Post) -> List[Dict[str, str]]:
         text_length = text_units(compose_text(post))
         if len(post.media_asset_ids or []) > 10:
             issues.append({"level":"error", "code":"telegram_album", "message":"Telegram: maximal 10 Medien, keine automatische Aufteilung."})
+    if channel.platform == "x" and uses_delivery:
+        if (post.thread_parent_id or (post.generation_meta or {}).get("in_reply_to_tweet_id")):
+            issues.append({"level": "error", "code": "upload_post_thread", "message": "X über Upload-Post: eigenständige Posts planen."})
+        if "://" in (post.body_text or "") or "www." in (post.body_text or ""):
+            issues.append({"level": "warning", "code": "upload_post_links", "message": "Upload-Post entfernt anklickbare Links aus X-Beiträgen."})
     if text_length > limits.max_chars:
         issues.append(
             {
@@ -770,8 +775,8 @@ async def preflight(db: AsyncSession, post: Post) -> List[Dict[str, str]]:
         assets = (
             await db.execute(select(MediaAsset).where(MediaAsset.id.in_(asset_ids)))
         ).scalars().all()
-        if channel.platform in ("telegram", "instagram") and len(assets) != len(asset_ids):
-            issues.append({"level":"error", "code":"telegram_missing_media", "message":"Telegram: Medien fehlen oder sind doppelt ausgewählt."})
+        if (channel.platform == "telegram" or uses_delivery) and len(assets) != len(asset_ids):
+            issues.append({"level":"error", "code":"telegram_missing_media", "message":"Medien fehlen oder sind doppelt ausgewählt."})
         from autoposter.services.media_rules import combination_issue
         media_issue = combination_issue(channel.platform, assets)
         if media_issue:
@@ -830,7 +835,9 @@ async def preflight(db: AsyncSession, post: Post) -> List[Dict[str, str]]:
                     }
                 )
 
-        if len(assets) > limits.max_images_per_post and channel.platform not in ("telegram", "instagram"):
+        if channel.platform == "x" and uses_delivery and (len(assets) > 4 or any(a.mime == "image/gif" for a in assets)):
+            issues.append({"level": "error", "code": "upload_post_media", "message": "X über Upload-Post: bis zu vier statische Bilder oder ein MP4-Video auswählen."})
+        if len(assets) > limits.max_images_per_post and not uses_delivery and channel.platform != "telegram":
             issues.append(
                 {
                     "level": "warning",

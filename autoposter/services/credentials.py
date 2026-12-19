@@ -65,9 +65,9 @@ async def get_valid_credentials(db: AsyncSession, channel: Channel) -> Credentia
         )
 
     cred = to_credentials(row)
-    if channel.platform == "instagram":
-        if row.platform != "instagram" or not cred.external_user_id or cred.raw_meta.get("destination") != channel.handle or not channel.last_verified_at:
-            raise AdapterError("Instagram: Verbindung und Zielkonto zuerst in den Kanal-Einstellungen testen.")
+    if channel.platform == "instagram" or cred.raw_meta.get("provider") == "upload_post":
+        if row.platform != channel.platform or not cred.external_user_id or cred.raw_meta.get("destination") != channel.handle or not channel.last_verified_at:
+            raise AdapterError("Verbindung und Zielkonto zuerst in den Kanal-Einstellungen testen.")
         return cred
     if channel.platform == "telegram":
         if row.platform != "telegram" or not cred.raw_meta.get("chat_id") or cred.raw_meta.get("destination") != channel.handle or not channel.last_verified_at:

@@ -59,7 +59,7 @@
       <tr><td>PPV angeboten</td><td><strong>{{ today['offers'] }}</strong></td></tr>
       <tr><td>PPV gekauft</td><td><strong class="green-t">{{ today['purchases'] }}</strong></td></tr>
       <tr><td>Umsatz</td><td><strong>${{ today['revenue'] | dollars }}</strong></td></tr>
-      <tr><td>API-Kosten (OpenRouter)</td><td><strong>${{ '%.4f' | format(today['api_cost']) }}</strong></td></tr>
+      <tr><td>KI-API-Kosten</td><td><strong>${{ '%.4f' | format(today['api_cost']) }}</strong></td></tr>
     </table>
   </div>
   <div class="card">
@@ -69,7 +69,7 @@
       <tr><td>PPV angeboten</td><td><strong>{{ yesterday['offers'] }}</strong></td></tr>
       <tr><td>PPV gekauft</td><td><strong class="green-t">{{ yesterday['purchases'] }}</strong></td></tr>
       <tr><td>Umsatz</td><td><strong>${{ yesterday['revenue'] | dollars }}</strong></td></tr>
-      <tr><td>API-Kosten (OpenRouter)</td><td><strong>${{ '%.4f' | format(yesterday['api_cost']) }}</strong></td></tr>
+      <tr><td>KI-API-Kosten</td><td><strong>${{ '%.4f' | format(yesterday['api_cost']) }}</strong></td></tr>
     </table>
   </div>
 </div>

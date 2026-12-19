@@ -1,7 +1,4 @@
-"""OpenRouter-Anbindung fuer die Antwort-Generierung.
-
-OpenRouter ist OpenAI-kompatibel: POST /api/v1/chat/completions.
-"""
+"""OpenAI-kompatible Anbindung für die AutoChat-Generierung."""
 from __future__ import annotations
 
 import time
@@ -11,14 +8,15 @@ import httpx
 from autoposter.adapters.base import ExternalActionBlocked
 from autoposter.services.runtime import assert_autochat_action_allowed
 
+from . import db, persona_context
+from .llm_providers import PROVIDERS, VENICE_BASE_URL, VENICE_MODELS, active_provider, venice_payload
+
 
 def _post(*args, **kwargs):
     # All six content endpoints share this last pre-transport check.
     assert_autochat_action_allowed()
     return httpx.post(*args, **kwargs)
 
-
-from . import db, persona_context
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 
@@ -97,10 +95,29 @@ def build_messages(system_prompt: str, history: list[dict[str, Any]], me_uuid: s
     return messages
 
 
-def resolve_model(task: str) -> tuple[str, str]:
+def _completion(provider: str, *, headers: dict, json: dict, timeout: int):
+    if provider == "venice":
+        headers = {key: value for key, value in headers.items()
+                   if key not in {"HTTP-Referer", "X-Title"}}
+        return _post(f"{VENICE_BASE_URL}/chat/completions", headers=headers,
+                     json=venice_payload(json), timeout=timeout)
+    return _post(OPENROUTER_URL, headers=headers, json=json, timeout=timeout)
+
+
+def resolve_model(task: str, *, provider: str | None = None) -> tuple[str, str]:
     """Liefert (Modell, API-Key) fuer eine Aufgabe. Leere Aufgaben-Modelle fallen
     auf das Standard-Chat-Modell zurueck, damit nichts konfiguriert werden MUSS.
     Aufgaben: 'chat', 'caption', 'classifier', 'vision', 'memory'."""
+    if (provider or active_provider()) == "venice":
+        key = db.get_setting("venice_api_key", "")
+        field = {
+            "chat": "openrouter_model", "classifier": "classifier_model",
+            "memory": "memory_model", "caption": "ppv_caption_model", "vision": "vision_model",
+        }.get(task, "openrouter_model")
+        model = db.get_setting(VENICE_MODELS[field], "")
+        if task != "vision":
+            model = model or db.get_setting("venice_model", "")
+        return model, key
     okey = db.get_setting("openrouter_api_key", "")
     base = db.get_setting("openrouter_model", "openai/gpt-4o-mini")
     if task == "classifier":
@@ -125,9 +142,11 @@ def resolve_model(task: str) -> tuple[str, str]:
 
 
 def _record_cost(data: dict, model: str, category: str) -> None:
-    """Schreibt die von OpenRouter gemeldeten Kosten (usage.cost, USD) in die DB."""
+    """Schreibt die vom Anbieter gemeldeten USD-Kosten in die DB."""
     try:
         cost = ((data or {}).get("usage") or {}).get("cost")
+        if cost is None:
+            cost = ((data or {}).get("cost") or {}).get("usd")
         if cost:
             db.add_api_cost(float(cost), model, category)
     except (TypeError, ValueError, AttributeError):
@@ -135,13 +154,14 @@ def _record_cost(data: dict, model: str, category: str) -> None:
 
 
 def generate(messages: list[dict[str, str]], model: str = "", api_key: str = "",
-             category: str = "chat") -> str:
-    """Generiert Text. Ohne Angabe wird das Standard-Chat-Modell + OpenRouter-Key
-    verwendet; model/api_key koennen pro Aufgabe ueberschrieben werden."""
-    api_key = api_key or db.get_setting("openrouter_api_key", "")
-    model = model or db.get_setting("openrouter_model", "openai/gpt-4o-mini")
-    if not api_key:
-        raise OpenRouterError("Kein OpenRouter-API-Key hinterlegt")
+             category: str = "chat", *, provider: str | None = None) -> str:
+    """Generiert Text mit dem gewählten Aufgabenmodell."""
+    provider = provider or active_provider()
+    default_model, default_key = resolve_model("chat", provider=provider)
+    api_key = api_key or default_key
+    model = model or default_model
+    if not api_key or not model:
+        raise OpenRouterError(f"API-Schlüssel oder Chat-Modell für {PROVIDERS[provider]} fehlt")
     payload = {
         "model": model,
         "messages": messages,
@@ -171,13 +191,13 @@ def generate(messages: list[dict[str, str]], model: str = "", api_key: str = "",
     # OpenRouterError abfaengt - ein voruebergehender Timeout fuehrte dann zu
     # GAR KEINEM Wiederholungsversuch, und die Fan-Nachricht blieb unbeantwortet.
     try:
-        resp = _post(OPENROUTER_URL, headers=headers, json=payload, timeout=60)
+        resp = _completion(provider, headers=headers, json=payload, timeout=60)
     except ExternalActionBlocked:
         raise
     except Exception as exc:  # noqa: BLE001 - httpx.TimeoutException, SSLError, ...
-        raise OpenRouterError(f"Netzwerkfehler bei OpenRouter: {exc}") from exc
+        raise OpenRouterError(f"Netzwerkfehler bei {PROVIDERS[provider]}: {exc}") from exc
     if resp.status_code != 200:
-        raise OpenRouterError(f"OpenRouter-Fehler [{resp.status_code}]: {resp.text}")
+        raise OpenRouterError(f"{PROVIDERS[provider]}-Fehler [{resp.status_code}]: {resp.text}")
     try:
         data = resp.json()
     except ValueError as exc:
@@ -228,16 +248,17 @@ def _log_if_suspicious(data: dict, text: str, model: str, category: str) -> None
 
 def generate_retry(messages: list[dict[str, str]], model: str = "", api_key: str = "",
                    attempts: int = 3, delay_seconds: float = 0.0,
-                   category: str = "chat") -> str:
+                   category: str = "chat", *, provider: str | None = None) -> str:
     """Wie generate(), wiederholt aber bei LEERER Antwort (Reasoning-Modelle liefern
     manchmal nichts) bis zu `attempts` Mal. Zwischen den Versuchen wird `delay_seconds`
     gewartet (0 = keine Pause; sinnvoll nur im Hintergrundbetrieb). Gibt "" zurueck,
     wenn alle Versuche leer bleiben – der Aufrufer leitet dann zur manuellen Freigabe."""
     attempts = max(1, attempts)
+    provider = provider or active_provider()
     for i in range(attempts):
         netzfehler = False
         try:
-            text = generate(messages, model=model, api_key=api_key, category=category)
+            text = generate(messages, model=model, api_key=api_key, category=category, provider=provider)
         except OpenRouterError as exc:
             text = ""
             netzfehler = "Netzwerkfehler" in str(exc)
@@ -275,10 +296,10 @@ def generate_retry(messages: list[dict[str, str]], model: str = "", api_key: str
 def analyze_image(image_url: str, instruction: str = "") -> list[str]:
     """Laesst ein multimodales Modell das Bild beschreiben und gibt Tags zurueck.
     Nutzt einen eigenen Vision-API-Key, falls hinterlegt, sonst den Haupt-Key."""
-    api_key = db.get_setting("vision_api_key", "") or db.get_setting("openrouter_api_key", "")
-    if not api_key:
-        raise OpenRouterError("Kein OpenRouter-API-Key hinterlegt")
-    model = db.get_setting("vision_model", "openai/gpt-4o-mini")
+    provider = active_provider()
+    model, api_key = resolve_model("vision", provider=provider)
+    if not api_key or not model:
+        raise OpenRouterError(f"API-Schlüssel oder Bildanalysemodell für {PROVIDERS[provider]} fehlt")
     instruction = instruction or db.get_setting("vision_prompt", "")
     payload = {
         "model": model,
@@ -299,7 +320,7 @@ def analyze_image(image_url: str, instruction: str = "") -> list[str]:
         "HTTP-Referer": "http://localhost",
         "X-Title": "AutoChat",
     }
-    resp = _post(OPENROUTER_URL, headers=headers, json=payload, timeout=90)
+    resp = _completion(provider, headers=headers, json=payload, timeout=90)
     if resp.status_code != 200:
         raise OpenRouterError(f"Bildanalyse-Fehler [{resp.status_code}]: {resp.text}")
     data = resp.json()
@@ -317,10 +338,10 @@ def analyze_incoming_image(image_url: str) -> dict:
     nude/penis gelten als Kaufsignal (PPV). Bei Fehlern: woman=True (vorsichtige
     Default-Annahme), nude/penis=False, leere Beschreibung."""
     import json as _json
-    api_key = db.get_setting("vision_api_key", "") or db.get_setting("openrouter_api_key", "")
-    if not api_key or not image_url:
+    provider = active_provider()
+    model, api_key = resolve_model("vision", provider=provider)
+    if not api_key or not model or not image_url:
         return {"woman": True, "nude": False, "penis": False, "description": ""}
-    model = db.get_setting("vision_model", "openai/gpt-4o-mini")
     instruction = (
         "Du bekommst ein Bild, das ein Fan an eine Creatorin einer Adult-Plattform geschickt hat. "
         "Antworte AUSSCHLIESSLICH mit kompaktem JSON, ohne Erklaerung, im Format: "
@@ -348,7 +369,7 @@ def analyze_incoming_image(image_url: str) -> dict:
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json",
                "HTTP-Referer": "http://localhost", "X-Title": "AutoChat"}
     try:
-        resp = _post(OPENROUTER_URL, headers=headers, json=payload, timeout=90)
+        resp = _completion(provider, headers=headers, json=payload, timeout=90)
         if resp.status_code != 200:
             return {"woman": True, "nude": False, "penis": False, "description": ""}
         full = resp.json()
@@ -373,7 +394,7 @@ def _extract_content(data: dict) -> str:
     try:
         choice = data["choices"][0]
     except (KeyError, IndexError, TypeError) as exc:
-        raise OpenRouterError(f"Unerwartete OpenRouter-Antwort: {data}") from exc
+        raise OpenRouterError(f"Unerwartete Modellantwort: {data}") from exc
     msg = choice.get("message") or {}
     content = msg.get("content")
     if isinstance(content, list):  # manche Modelle liefern eine Content-Teile-Liste
@@ -396,8 +417,9 @@ def classify_message(text: str, notes: str = "") -> dict:
     Bei Fehlern wird ein leeres/neutrales Dict zurueckgegeben."""
     import json as _json
 
-    model, api_key = resolve_model("classifier")
-    if not api_key or not (text or "").strip():
+    provider = active_provider()
+    model, api_key = resolve_model("classifier", provider=provider)
+    if not api_key or not model or not (text or "").strip():
         return {}
     system = (
         "Du bewertest die Nachricht eines Fans an eine Creatorin auf einer Adult-Plattform "
@@ -441,7 +463,7 @@ def classify_message(text: str, notes: str = "") -> dict:
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json",
                "HTTP-Referer": "http://localhost", "X-Title": "AutoChat"}
     try:
-        resp = _post(OPENROUTER_URL, headers=headers, json=payload, timeout=45)
+        resp = _completion(provider, headers=headers, json=payload, timeout=45)
         if resp.status_code != 200:
             return {}
         full = resp.json()
@@ -479,13 +501,11 @@ def confirm_ppv(messages_chrono: list, me_uuid: str, reason: str,
     geprueft=False bedeutet: Pruefung war nicht moeglich (kein Key, Netzfehler).
     """
     ergebnis = {"ok": False, "grund": "", "geprueft": False}
-    api_key = db.get_setting("openrouter_api_key", "")
-    if not api_key:
-        ergebnis["grund"] = "kein API-Key"
+    provider = active_provider()
+    model, api_key = resolve_model("classifier", provider=provider)
+    if not api_key or not model:
+        ergebnis["grund"] = "API-Schlüssel oder Analysemodell fehlt"
         return ergebnis
-
-    model = db.get_setting("classifier_model", "") or db.get_setting(
-        "openrouter_model", "openai/gpt-4o-mini")
 
     # Verlauf kompakt aufbereiten - nur die letzten Nachrichten, gekuerzt
     n = int(db.get_setting("ppv_confirm_context_messages", 8) or 8)
@@ -531,7 +551,7 @@ def confirm_ppv(messages_chrono: list, me_uuid: str, reason: str,
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json",
                "HTTP-Referer": "http://localhost", "X-Title": "AutoChat"}
     try:
-        resp = _post(OPENROUTER_URL, headers=headers, json=payload, timeout=45)
+        resp = _completion(provider, headers=headers, json=payload, timeout=45)
         if resp.status_code != 200:
             ergebnis["grund"] = f"HTTP {resp.status_code}"
             return ergebnis
@@ -586,8 +606,9 @@ def consolidate_memory(current: dict, new_messages: list[dict],
     max_long = int(limits.get("long", 14))
     max_short = int(limits.get("short", 12))
 
-    model, api_key = resolve_model("memory")
-    if not api_key or not new_messages:
+    provider = active_provider()
+    model, api_key = resolve_model("memory", provider=provider)
+    if not api_key or not model or not new_messages:
         return {}
 
     bestand = {
@@ -717,7 +738,7 @@ def consolidate_memory(current: dict, new_messages: list[dict],
                "HTTP-Referer": "http://localhost", "X-Title": "AutoChat"}
     roh = ""      # fuer die Fehlermeldung, siehe unten
     try:
-        resp = _post(OPENROUTER_URL, headers=headers, json=payload, timeout=90)
+        resp = _completion(provider, headers=headers, json=payload, timeout=90)
         if resp.status_code != 200:
             db.log("warn", "memory", f"Verdichtung: HTTP {resp.status_code}",
                    resp.text[:300])

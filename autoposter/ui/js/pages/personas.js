@@ -6,6 +6,7 @@ import { examplesEditor } from '../examples.js?v=persona-hashtags-20261121-1'
 export default async function renderPersonas() {
   let [personas, channels] = await Promise.all([api.personas(), api.channels()])
   const state = { active: personas[0] || null }
+  let modelCatalog
 
   const listBox = h('aside', { class: 'persona-list' })
   const detailBox = h('div', { class: 'persona-editor' })
@@ -51,7 +52,20 @@ export default async function renderPersonas() {
     const emoji = h('select', {}, ...[['none', 'keine'], ['sparse', 'sparsam'], ['liberal', 'großzügig']]
       .map(([v, l]) => h('option', { value: v, selected: v === p.emoji_policy }, l)))
     const temp = h('input', { type: 'number', step: '0.1', value: p.temperature })
-    const model = h('input', { value: p.model_override || '', placeholder: 'z. B. anthropic/claude-sonnet-4' })
+    const model = h('select', {}, h('option', {value: ''}, 'Standardmodell'))
+    if (p.model_override) model.add(new Option(p.model_override, p.model_override, true, true))
+    modelCatalog ??= api.openrouterModels().catch(() => null)
+    modelCatalog.then(catalog => {
+      if (!catalog?.models?.length) {
+        const unavailable = new Option('Modellliste nicht verfügbar', '')
+        unavailable.disabled = true
+        model.add(unavailable)
+        return
+      }
+      for (const entry of catalog.models) {
+        if (entry.id !== p.model_override) model.add(new Option(entry.name || entry.id, entry.id))
+      }
+    })
     const forbidden = h('input', { value: (p.forbidden_topics || []).join(', ') })
     const hashtags = h('input', { value: (p.hashtag_pool || []).join(', '),disabled:p.generate_separate_hashtags===false })
     const separateHashtags = h('input',{type:'checkbox',checked:p.generate_separate_hashtags!==false,'aria-label':'Hashtags zusätzlich im separaten Feld erzeugen'})
@@ -152,7 +166,7 @@ export default async function renderPersonas() {
             field('Emojis', emoji),
             field('Temperatur', temp),
           ),
-          field('Modell (leer = Standard)', model),
+          field('OpenRouter-Modell (leer = Standard)', model),
         ),
         h('div', {},
           field('Verbotene Themen (kommagetrennt)', forbidden),

@@ -181,6 +181,7 @@ class PolicyOut(ORMModel, PolicyBase):
 
 class ChannelCreate(BaseModel):
     instagram_provider: Literal["buffer", "upload_post"] = "buffer"
+    x_provider: Literal["direct", "upload_post"] = "direct"
     telegram_mode: Literal['free', 'paid'] = 'free'
     telegram_content: Literal['images', 'sets', 'mixed'] = 'mixed'
     telegram_interval_days: int = Field(default=1, ge=1, le=365)
@@ -259,6 +260,7 @@ class TelegramSetup(BaseModel):
 
 class ChannelOut(ORMModel):
     instagram_provider: Literal["buffer", "upload_post"] = "buffer"
+    x_provider: Literal["direct", "upload_post"] = "direct"
     telegram_mode: Literal['free', 'paid'] = 'free'
     telegram_content: Literal['images', 'sets', 'mixed'] = 'mixed'
     telegram_interval_days: int = Field(default=1, ge=1, le=365)

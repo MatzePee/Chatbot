@@ -569,7 +569,7 @@ def consolidate(user_uuid: str, force: bool = False) -> tuple[bool, str]:
     if not result:
         return (False, "Modell lieferte kein verwertbares Ergebnis")
 
-    model = db.get_setting("memory_model", "") or db.get_setting("openrouter_model", "")
+    model = openrouter.resolve_model("memory")[0]
     merged = _merge(mem, result)
     verfallen = prune_short(merged)
     save(user_uuid, merged, model=model, reset_dirty=True,
@@ -808,8 +808,9 @@ def start_backfill(user_uuid: str, name: str = "", auto: bool = False) -> tuple[
     worker = _backfill_workers.get()
     if not db.get_setting("messages_store_enabled", True):
         return (False, "Einstellung 'Chatverlauf lokal mitschreiben' ist ausgeschaltet")
-    if not db.get_setting("openrouter_api_key", ""):
-        return (False, "kein OpenRouter-API-Key hinterlegt")
+    model, key = openrouter.resolve_model("memory")
+    if not key or not model:
+        return (False, "API-Schlüssel oder Gedächtnismodell fehlt")
     if auto:
         # Nur fuer den Automatikpfad. Der Handknopf soll ausdruecklich auch dann
         # gehen, wenn das Gedaechtnis global aus ist - genau dafuer ist er da.

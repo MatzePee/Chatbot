@@ -23,7 +23,7 @@ from starlette.concurrency import run_in_threadpool
 from .preview import enabled as preview_enabled, install_network_guard, PreviewMiddleware, PreviewNetworkBlocked, MESSAGE, status as preview_status
 install_network_guard()
 
-from . import csv_import, db, default_docs, deployment, fanvue, memory, openrouter, poller
+from . import csv_import, db, default_docs, deployment, fanvue, fanvue_comments, memory, openrouter, poller
 from .character_state import CharacterDict
 from .character_tasks import CharacterThread
 
@@ -133,6 +133,31 @@ def _base_ctx(request: Request) -> dict:
 
 
 # ------------------------------------------------------------------ Dashboard
+@app.get("/fanvue-comments", response_class=HTMLResponse)
+def fanvue_comments_page(request: Request, saved: bool = False):
+    ctx = _base_ctx(request)
+    tokens = ctx["tokens"]
+    account_uuid = tokens["account_uuid"] if tokens else ""
+    handle = (tokens["account_handle"] or "") if tokens else ""
+    ctx.update(comment_settings=fanvue_comments.settings(), saved=saved,
+               max_interval=fanvue_comments.MAX_INTERVAL, max_limit=fanvue_comments.MAX_LIMIT,
+               fanvue_post_base=f"https://www.fanvue.com/{_q(handle, safe='')}/post/" if handle else "",
+               comment_status=dict(fanvue_comments.status),
+               replies=db.list_fanvue_comment_replies(account_uuid) if account_uuid else [])
+    return templates.TemplateResponse("fanvue_comments.html", ctx)
+
+
+@app.post("/fanvue-comments")
+def save_fanvue_comments(request: Request,
+                         interval: int = Form(..., ge=1, le=fanvue_comments.MAX_INTERVAL),
+                         limit: int = Form(..., ge=1, le=fanvue_comments.MAX_LIMIT),
+                         enabled: bool = Form(False)):
+    db.set_setting(fanvue_comments.SETTINGS_KEY, {"enabled": enabled, "interval": interval, "limit": limit})
+    owner = request.query_params.get("character_id")
+    suffix = f"&character_id={_q(owner, safe='')}" if owner else ""
+    return RedirectResponse(f"/fanvue-comments?saved=true{suffix}", status_code=303)
+
+
 def _display(name_map, uuid):
     handle, display = name_map.get(uuid, ("", ""))
     return {"uuid": uuid, "handle": handle, "display_name": display or handle or uuid[:8]}
@@ -1878,9 +1903,31 @@ async def common_ai_usage():
             'by_task': [{'task': task, 'calls': int(count), 'cost_usd': float(cost or 0)} for task,count,cost in rows]}
 
 
+@app.get('/settings/shared/ai/{provider}/models', dependencies=[Depends(_settings_admin)])
+async def common_ai_models(provider: str, refresh: bool = False):
+    from .llm_providers import PROVIDERS
+    from autoposter.services.llm import list_models
+    if provider not in PROVIDERS:
+        raise HTTPException(404, 'Unbekannter KI-Anbieter')
+    return await list_models(refresh=refresh, provider=provider)
+
+
+@app.post('/settings/shared/ai/{provider}/test', dependencies=[Depends(_settings_admin)])
+async def common_ai_test(provider: str, payload: dict):
+    from .llm_providers import PROVIDERS
+    from autoposter.services.llm import test_connection
+    if provider not in PROVIDERS:
+        raise HTTPException(404, 'Unbekannter KI-Anbieter')
+    model = payload.get('model')
+    if not isinstance(model, str) or not model.strip():
+        raise HTTPException(422, 'Bitte ein Modell auswählen')
+    return await test_connection(model=model, provider=provider)
+
+
 @app.post('/settings/shared/ai', dependencies=[Depends(_settings_admin)])
 async def save_common_ai(request: Request):
     from .setting_scope import GLOBAL_AI_KEYS, GLOBAL_TECHNICAL_SECRET_KEYS
+    from .llm_providers import PROVIDERS
     import math
     form = await request.form()
     values = {}
@@ -1901,13 +1948,15 @@ async def save_common_ai(request: Request):
             elif key in {'temperature','openrouter_monthly_budget_usd'}:
                 val = float(val)
                 if not math.isfinite(val) or val < 0 or (key == 'temperature' and val > 2): raise ValueError
+            elif key == 'llm_provider' and val not in PROVIDERS:
+                raise ValueError
             elif key == 'reasoning_mode' and val not in {'none','exclude','default'}:
                 raise ValueError
         except (ValueError, TypeError):
             raise HTTPException(422, 'Ungültige technische KI-Einstellung')
         values[key] = val
     db.set_technical_settings(values, audit=('info', 'system', 'Gemeinsame KI-Einstellungen gespeichert', ''))
-    return RedirectResponse('/settings/shared?saved=ai#ai', status_code=303)
+    return RedirectResponse('/settings/shared?view=ai&saved=ai#ai', status_code=303)
 
 
 def _comfyui_fields(comfy_url, comfy_model):
@@ -1997,14 +2046,17 @@ def shared_settings_page(request: Request, saved: str = "", section: str = "shar
     from autoposter.services import appconfig
     from .setting_scope import GLOBAL_TECHNICAL_KEYS
     for key in GLOBAL_TECHNICAL_KEYS & appconfig.FIELDS.keys():
-        value = appconfig.current(key)
+        present, value = db.technical_setting(key)
+        if not present:
+            value = appconfig.current(key)
         if value is not None:
             values[key] = value
     if section == "shared" and request.query_params.get("view") == "system":
         from autoposter.services import video_tools
         ctx["missing_video_tools"] = [name for name, path in video_tools.paths().items() if not path]
+    from .llm_providers import PROVIDERS, VENICE_MODELS
     ctx.update(s=values, saved=saved, workspace_area="settings",
-               settings_section=section)
+               settings_section=section, llm_providers=PROVIDERS, venice_models=VENICE_MODELS)
     return templates.TemplateResponse("autopost_settings.html" if section != "shared" else "shared_settings.html", ctx)
 
 

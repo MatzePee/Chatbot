@@ -40,7 +40,7 @@
         {% include "_settings_navigation.html" %}
         {% set links = [] %}
       {% else %}
-        {% set links = [('/', '◫', 'Dashboard'), ('/queue', '☷', 'Vorschläge' if preview else 'Freigabe'), ('/chats', '◉', 'Subs'), ('/ppv', '▦', 'PPV'), ('/reports', '▤', 'Reports'), ('/test', '▷', 'Test'), ('/logs', '≡', 'Logs'), ('/settings/shared?section=autochat&view=autochat', '⚙', 'AutoChat-Einstellungen')] %}
+        {% set links = [('/', '◫', 'Dashboard'), ('/queue', '☷', 'Vorschläge' if preview else 'Freigabe'), ('/chats', '◉', 'Subs'), ('/fanvue-comments', '☏', 'Fanvue Kommentare'), ('/ppv', '▦', 'PPV'), ('/reports', '▤', 'Reports'), ('/test', '▷', 'Test'), ('/logs', '≡', 'Logs'), ('/settings/shared?section=autochat&view=autochat', '⚙', 'AutoChat-Einstellungen')] %}
       {% endif %}
       {% for href, icon, label in links %}
         {% set active = request.url.path == href or (href not in ['/', '/settings', '/settings/shared'] and request.url.path.startswith(href + '/')) %}

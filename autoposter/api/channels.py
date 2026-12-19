@@ -59,7 +59,7 @@ from autoposter.services import media as media_service
 from autoposter.services import watermark
 from autoposter.services import rhythm
 from autoposter.services import oauthapp
-from autoposter.services import fanvue_channels
+from autoposter.services import fanvue_channels, upload_post
 
 router = APIRouter(tags=["channels"])
 
@@ -255,12 +255,18 @@ async def _to_out(db: AsyncSession, channel: Channel) -> ChannelOut:
         out.connection_source = "telegram_bot"
         out.has_bot_token = bool(channel.credential_id)
     if channel.platform == "instagram":
-        from autoposter.services import upload_post
         out.instagram_provider = await upload_post.provider(db, channel)
         out.connection_source = out.instagram_provider
         out.app_configured = False
         out.redirect_uri = ""
         out.uses_own_app = False
+    if channel.platform == "x" and await upload_post.provider(db, channel) == "upload_post":
+        out.x_provider = out.connection_source = "upload_post"
+        out.is_connected = bool(channel.credential_id and channel.last_verified_at)
+        out.app_configured = out.uses_own_app = False
+        out.oauth_client_id = out.oauth_app_name = ""
+        out.has_client_secret = False
+        out.redirect_uri = ""
     out.last_verified_at = channel.last_verified_at
     out.verified_account = channel.verified_account
     out.has_watermark = watermark.path_for(channel.id).exists()
@@ -294,6 +300,8 @@ async def create_channel(
     db: AsyncSession = Depends(get_db),
     _: User = Depends(require_admin),
 ) -> ChannelOut:
+    if payload.platform == "x_upload_post":
+        payload = payload.model_copy(update={"platform": "x", "x_provider": "upload_post"})
     if payload.platform not in ("x", "fanvue", "telegram", "instagram"):
         raise HTTPException(400, "Unbekannte Plattform")
     try:
@@ -331,7 +339,7 @@ async def create_channel(
     if current_character() is not None:
         channel.is_active = False
         channel.auto_plan_enabled = False
-    if channel.platform in ("telegram", "instagram"):
+    if channel.platform in ("telegram", "instagram") or (channel.platform == "x" and payload.x_provider == "upload_post"):
         channel.is_active = False
         channel.auto_plan_enabled = False
         channel.default_audience = ""
@@ -343,8 +351,8 @@ async def create_channel(
             channel.handle = tokens['account_handle'] or ''
         channel.health = chatbot_fanvue.health(channel)
         channel.health_note = 'Verbindung über AutoChat' if channel.health == 'ok' else 'Bitte AutoChat-Verbindung und Kanal-Handle prüfen.'
-    if channel.platform == "instagram" and payload.instagram_provider == "upload_post":
-        credential = ChannelCredential(platform="instagram", raw_meta={"provider": "upload_post"})
+    if (channel.platform == "instagram" and payload.instagram_provider == "upload_post") or (channel.platform == "x" and payload.x_provider == "upload_post"):
+        credential = ChannelCredential(platform=channel.platform, raw_meta={"provider": "upload_post", "platform": channel.platform})
         db.add(credential)
         await db.flush()
         channel.credential_id = credential.id
@@ -418,13 +426,14 @@ async def update_channel(
         raise HTTPException(404, "Kanal nicht gefunden")
 
     data = payload.model_dump(exclude_unset=True)
-    if channel.platform == "instagram":
+    uses_delivery = await upload_post.uses_delivery(db, channel)
+    if uses_delivery:
         from autoposter.services import buffer_channels
         if payload.handle is not None and payload.handle != channel.handle and await buffer_channels.pending(db, channel):
-            raise HTTPException(409, "Zuerst offene Buffer-Versandvorgänge klären.")
+            raise HTTPException(409, "Zuerst offene Versandvorgänge klären.")
         if data.get("is_active") and not channel.last_verified_at:
-            raise HTTPException(422, "Zuerst Buffer-Konto und Webspace testen.")
-    if channel.platform in ("telegram", "instagram") and payload.handle is not None and payload.handle != channel.handle:
+            raise HTTPException(422, "Zuerst den Zugang und das Zielkonto testen.")
+    if (channel.platform == "telegram" or uses_delivery) and payload.handle is not None and payload.handle != channel.handle:
         channel.last_verified_at = None
         channel.health = ChannelHealth.needs_reauth.value
     fixed = fanvue_channels.fixed_audience(channel)
@@ -523,7 +532,7 @@ async def deletion_preview(
     )
     total_posts = await count(Post, Post.channel_id == channel_id)
     external = {"external_deliveries": 0, "hosted_files": 0, "requires_external_detach": False}
-    if channel.platform == "instagram":
+    if await upload_post.uses_delivery(db, channel):
         from autoposter.services import buffer_channels
         posts = (await db.execute(select(Post).where(Post.channel_id == channel.id))).scalars().all()
         external = buffer_channels.deletion_details(posts)
@@ -577,7 +586,7 @@ async def delete_channel(
     if fanvue_channels.fixed_audience(channel):
         raise HTTPException(409, 'Dieser Kanal gehört zur gemeinsamen Fanvue-Verbindung. Bitte bei Bedarf pausieren.')
 
-    if channel.platform == "instagram":
+    if await upload_post.uses_delivery(db, channel):
         from autoposter.services import buffer_channels
         posts = (await db.execute(select(Post).where(Post.channel_id == channel.id))).scalars().all()
         buffer_channels.validate_channel_deletion(channel, posts, detach_external=detach_external, confirm_name=confirm_name)
@@ -644,8 +653,8 @@ async def pause_channel(
     ).scalar_one_or_none()
     if not channel:
         raise HTTPException(404, "Kanal nicht gefunden")
-    if channel.platform == "instagram" and not paused and not channel.last_verified_at:
-        raise HTTPException(422, "Zuerst Buffer-Konto und Webspace testen.")
+    if await upload_post.uses_delivery(db, channel) and not paused and not channel.last_verified_at:
+        raise HTTPException(422, "Zuerst den Zugang und das Zielkonto testen.")
     channel.health = ChannelHealth.paused.value if paused else ChannelHealth.ok.value
     channel.is_active = not paused
     db.add(channel)
@@ -688,6 +697,8 @@ async def oauth_start(
         ).scalar_one_or_none()
         if not channel:
             raise HTTPException(404, "Kanal nicht gefunden")
+        if await upload_post.provider(db, channel) == "upload_post":
+            raise HTTPException(409, "Dieser Kanal verwendet Upload-Post.")
         app = oauthapp.for_channel(channel)
     else:
         app = oauthapp.global_app(platform)
@@ -772,6 +783,8 @@ async def oauth_callback(
         channel = (
             await db.execute(select(Channel).where(Channel.id == row.channel_id))
         ).scalar_one_or_none()
+    if channel and await upload_post.provider(db, channel) == "upload_post":
+        return page("Verbindung abgebrochen", "Dieser Kanal verwendet Upload-Post.", False)
     app = oauthapp.for_channel(channel) if channel else oauthapp.global_app(platform)
 
     adapter = get_adapter(platform)
@@ -811,13 +824,18 @@ async def oauth_callback(
 
 @router.get("/channels/{channel_id}/upload-post")
 async def upload_post_settings(channel_id: uuid.UUID, db: AsyncSession = Depends(get_db), _: User = Depends(require_admin)):
-    from autoposter.services import upload_post
     return await upload_post.settings(db, await _channel_or_404(db, channel_id))
+
+
+@router.post("/channels/{channel_id}/upload-post/enable", response_model=ChannelOut)
+async def enable_upload_post(channel_id: uuid.UUID, db: AsyncSession = Depends(get_db), _: User = Depends(require_admin)):
+    channel = await _channel_or_404(db, channel_id)
+    await upload_post.enable(db, channel)
+    return await _to_out(db, channel)
 
 
 @router.put("/channels/{channel_id}/upload-post", response_model=ChannelOut)
 async def save_upload_post(channel_id: uuid.UUID, payload: UploadPostSetup, db: AsyncSession = Depends(get_db), _: User = Depends(require_admin)):
-    from autoposter.services import upload_post
     channel = await _channel_or_404(db, channel_id)
     await upload_post.save(db, channel, payload)
     return await _to_out(db, channel)
@@ -825,7 +843,6 @@ async def save_upload_post(channel_id: uuid.UUID, payload: UploadPostSetup, db: 
 
 @router.post("/channels/{channel_id}/upload-post/profiles")
 async def upload_post_profiles(channel_id: uuid.UUID, db: AsyncSession = Depends(get_db), _: User = Depends(require_admin)):
-    from autoposter.services import upload_post
     return await upload_post.discover(db, await _channel_or_404(db, channel_id))
 
 
@@ -889,11 +906,10 @@ async def test_channel(
             raise HTTPException(403, "Admin erforderlich")
         from autoposter.services import telegram_channels
         return await telegram_channels.test(db, channel)
-    if channel.platform == "instagram":
+    if await upload_post.uses_delivery(db, channel):
         if _.role != "admin":
             raise HTTPException(403, "Admin erforderlich")
         from autoposter.services import buffer_channels
-        from autoposter.services import upload_post
         if await upload_post.provider(db, channel) == "upload_post":
             return await upload_post.test(db, channel)
         return await buffer_channels.test(db, channel)
@@ -1071,8 +1087,7 @@ async def disconnect(
             await db.delete(row)
         channel.last_verified_at = None
         channel.verified_account = ""
-    if channel.platform == "instagram":
-        from autoposter.services import upload_post
+    if await upload_post.uses_delivery(db, channel):
         if await upload_post.provider(db, channel) == "upload_post":
             from autoposter.services import buffer_channels
             for post in (await db.execute(select(Post).where(Post.channel_id == channel.id))).scalars().all():
@@ -1081,7 +1096,7 @@ async def disconnect(
             credential.access_token_enc = None
             credential.refresh_token_enc = None
             credential.external_user_id = None
-            credential.raw_meta = {"provider": "upload_post"}
+            credential.raw_meta = {"provider": "upload_post", "platform": channel.platform}
             channel.last_verified_at = None
             channel.verified_account = ""
             channel.health = "needs_reauth"
@@ -1096,7 +1111,7 @@ async def disconnect(
         for post in (await db.execute(select(Post).where(Post.channel_id == channel.id))).scalars().all():
             buffer_channels.editable(post, deleting=True)
         if await buffer_channels.pending(db, channel):
-            raise HTTPException(409, "Zuerst offene Buffer-Versandvorgänge klären.")
+            raise HTTPException(409, "Zuerst offene Versandvorgänge klären.")
         row = await db.get(ChannelCredential, channel.credential_id) if channel.credential_id else None
         channel.last_verified_at = None
         channel.verified_account = ""

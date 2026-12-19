@@ -354,10 +354,10 @@ async def ensure_descriptions(
     wird hier notfalls unmittelbar vor der Textgenerierung beschrieben.
     """
     # Lokaler Import: llm hängt an appconfig, media wird sehr früh geladen.
-    from autoposter.services.appconfig import current as cfg
-    from autoposter.services.llm import llm
+    from app.llm_providers import active_provider
+    from autoposter.services.llm import llm, provider_key
 
-    if not cfg("openrouter_api_key"):
+    if not provider_key(active_provider()):
         return 0
 
     done = 0

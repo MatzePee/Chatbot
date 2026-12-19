@@ -1,5 +1,5 @@
-import { platformDefaultsCard, connectionCard } from './settings.js?v=persona-hashtags-20261121-1'
-import { api } from '../api.js?v=persona-hashtags-20261121-1'
+import { platformDefaultsCard, connectionCard } from './settings.js?v=x-upload-post-20261219-2'
+import { api } from '../api.js?v=x-upload-post-20261219-2'
 import { platformIcon } from '../platform-icon.js?v=persona-hashtags-20261121-1'
 import { watermarkEditor } from '../watermark.js?v=persona-hashtags-20261121-1'
 import { h, clear, empty, field, modal, toast, guard, fmtDateTime } from '../ui.js?v=persona-hashtags-20261121-1'
@@ -80,7 +80,7 @@ export default async function renderChannels() {
         ),
         c.health_note ? h('div', { style: { fontSize: '13px', color: c.health === 'ok' ? '#17683c' : c.health === 'paused' ? '#526074' : '#80520b' } }, c.health_note) : null,
         h('div', { class: 'hint', style: { fontSize: '13px' } },
-          c.platform === 'instagram' ? (c.instagram_provider === 'upload_post' ? 'Instagram über Upload-Post · direkter Datei-Upload' : 'Instagram über Buffer · FTPS-Webspace') : c.platform === 'telegram' ? 'Eigener Telegram-Publikationsbot · kein Benachrichtigungsbot' : c.platform === 'fanvue' ? 'Gemeinsame Verbindung · AutoChat' : c.uses_own_app
+          c.x_provider === 'upload_post' ? 'X über Upload-Post · Direktupload' : c.platform === 'instagram' ? (c.instagram_provider === 'upload_post' ? 'Instagram über Upload-Post · direkter Datei-Upload' : 'Instagram über Buffer · FTPS-Webspace') : c.platform === 'telegram' ? 'Eigener Telegram-Publikationsbot · kein Benachrichtigungsbot' : c.platform === 'fanvue' ? 'Gemeinsame Verbindung · AutoChat' : c.uses_own_app
             ? `Eigene App${c.oauth_app_name ? ' „' + c.oauth_app_name + '"' : ''} · ${c.oauth_client_id.slice(0, 12)}…`
             : (c.app_configured ? 'Globale App aus den Einstellungen' : 'Keine App hinterlegt')),
         // Eine Client-ID ohne Secret ist der häufigste stille Fehler: Der Kanal
@@ -102,8 +102,10 @@ export default async function renderChannels() {
         h('div', { class: 'row' },
           c.platform === 'fanvue'
             ? h('a', { class: 'btn small', href: '/settings/shared?section=autochat#fanvue' }, 'Gemeinsame Verbindung')
+            : c.connection_source === 'upload_post'
+            ? h('button', {class:'small', onClick:guard(() => openUploadPost(c))}, 'Upload-Post-Zugang')
             : c.platform === 'instagram'
-            ? h('button', {class:'small', onClick:guard(() => c.instagram_provider === 'upload_post' ? openUploadPost(c) : openBuffer(c))}, c.instagram_provider === 'upload_post' ? 'Upload-Post-Zugang' : 'Buffer & Webspace')
+            ? h('button', {class:'small', onClick:guard(() => openBuffer(c))}, 'Buffer & Webspace')
             : c.platform === 'telegram'
             ? h('button', {class:'small', onClick: () => openTelegram(c)}, 'Bot-Zugang')
             : c.is_connected
@@ -120,8 +122,10 @@ export default async function renderChannels() {
             class: 'small',
             onClick: guard(async () => { await api.pauseChannel(c.id, c.is_active); toast.ok('Status geändert'); reload() }),
           }, c.is_active ? 'Pausieren' : 'Fortsetzen'),
-          c.platform === 'instagram' && c.is_connected ? h('button',{class:'small',onClick:guard(async()=>{await api.disconnect(c.id);toast.ok('Getrennt');reload()})},'Trennen') : null,
-          c.platform === 'x' ? h('button', { class: 'small', onClick: () => openApp(c) }, 'API-Zugang') : null,
+          (c.platform === 'instagram' || c.x_provider === 'upload_post') && c.is_connected ? h('button',{class:'small',onClick:guard(async()=>{await api.disconnect(c.id);toast.ok('Getrennt');reload()})},'Trennen') : null,
+          c.platform === 'x' && c.x_provider !== 'upload_post' ? h('button', { class: 'small', onClick: () => openApp(c) }, 'X API-Zugang') : null,
+          c.platform === 'x' && c.connection_source !== 'upload_post' && !c.is_connected
+            ? h('button', { class:'small', onClick:guard(() => openUploadPost(c)) }, 'Upload-Post-Zugang') : null,
           c.platform === 'telegram' && c.has_bot_token ? h('button', {class:'small',onClick:guard(async()=>{ await api.disconnect(c.id); toast.ok('Getrennt'); reload() })}, 'Trennen') : null,
           h('button', { class: 'small', onClick: (e) => runTest(c, e.target) }, 'Testen'),
           h('button', { class: 'small', onClick: () => openPolicy(c) }, 'Einstellungen'),
@@ -150,7 +154,7 @@ export default async function renderChannels() {
         h('div', { class: 'col' },
           h('div', { class: r.ok ? 'okbox' : 'errbox' }, r.message),
           r.warning ? h('div', { class: 'warnbox' }, r.warning) : null,
-          h('table', {}, h('tbody', {}, ...(channel.platform === 'instagram' && channel.instagram_provider === 'upload_post' ? [['Verbindung','Upload-Post → Instagram'],['Account',r.account || '—'],['Instagram-ID',r.account_id || '—'],['Prüfung','Nur Profil und Kontoverbindung gelesen. Kein Beitrag, kein Medienupload.']] : channel.platform === 'instagram' ? [['Verbindung','Buffer → Instagram'],['Account',r.account || '—'],['Buffer-Konto-ID',r.account_id || '—'],['Prüfung','FTPS-Testdatei hochgeladen, über HTTPS gelesen und entfernt. Kein Instagram-Post.']] : channel.platform === 'telegram' ? [
+          h('table', {}, h('tbody', {}, ...(channel.connection_source === 'upload_post' ? [['Verbindung','Upload-Post → ' + (channel.platform === 'x' ? 'X' : 'Instagram')],['Account',r.account || '—'],['Account-ID',r.account_id || '—'],['Prüfung','Nur Profil und Kontoverbindung gelesen. Kein Beitrag, kein Medienupload.']] : channel.platform === 'instagram' ? [['Verbindung','Buffer → Instagram'],['Account',r.account || '—'],['Buffer-Konto-ID',r.account_id || '—'],['Prüfung','FTPS-Testdatei hochgeladen, über HTTPS gelesen und entfernt. Kein Instagram-Post.']] : channel.platform === 'telegram' ? [
             ['Plattform','Telegram'], ['Bot-ID',r.account_id || '—'], ['Bot',r.account || '—'], ['Kanal-ID',r.chat_id || '—'], ['Prüfung','Nur lesend – keine Testnachricht'],
           ] : [
             ['Plattform', r.platform],
@@ -178,24 +182,32 @@ export default async function renderChannels() {
   })
 
   async function openUploadPost(channel) {
+    if (channel.platform === 'x' && channel.connection_source !== 'upload_post') {
+      channel = await api.enableUploadPost(channel.id)
+      channels = channels.map(c => c.id === channel.id ? channel : c)
+      draw()
+    }
     const saved=await api.uploadPostSettings(channel.id)
-    modal(`Instagram über Upload-Post — ${channel.display_name}`,close=>{
+    const platformName = channel.platform === 'x' ? 'X' : 'Instagram'
+    modal(`${platformName} über Upload-Post — ${channel.display_name}`,close=>{
       const key=h('input',{type:'password',autocomplete:'new-password','aria-label':'Upload-Post API Key',placeholder:saved.has_api_key?'Gespeichert – leer lassen zum Beibehalten':'API Key aus Upload-Post'})
       const profile=h('select',{'aria-label':'Upload-Post-Profil'},h('option',{value:''},'Zuerst Profile laden'))
-      if(saved.profile)profile.appendChild(h('option',{value:saved.profile,selected:true},saved.profile+' (gespeichert)'))
+      let hasKey = saved.has_api_key
+      if(saved.profile)profile.appendChild(h('option',{value:saved.profile,selected:true},channel.verified_account ? `${platformName} @${channel.verified_account} · Profil: ${saved.profile}` : `Upload-Post-Profil: ${saved.profile} (gespeichert)`))
       const status=h('div',{class:'hint',role:'status','aria-live':'polite'})
-      const store=async()=>{await api.saveUploadPost(channel.id,{api_key:key.value.trim(),profile:profile.value});key.value='';status.textContent='Gespeichert. Kanal pausiert; automatische Planung aus.'}
+      const store=async()=>{await api.saveUploadPost(channel.id,{api_key:key.value.trim(),profile:profile.value});key.value='';hasKey=true;status.textContent='Gespeichert. Kanal pausiert; automatische Planung aus.'}
       return h('div',{class:'col'},
         h('p',{},'Bilder und Videos werden direkt vom CreatorStudio an Upload-Post übertragen. Für diesen Versandweg wird kein FTP-Zugang und keine öffentliche Medien-Subdomain benötigt.'),
         field('Upload-Post API Key',key,'Verschlüsselt gespeichert. Leer = vorhandenen Schlüssel beibehalten.'),
         h('button',{onClick:guard(async e=>{const button=e.currentTarget;button.disabled=true;try{
-          await store();const rows=await api.uploadPostProfiles(channel.id);const old=profile.value;clear(profile).appendChild(h('option',{value:''},'Profil auswählen'))
-          for(const row of rows)profile.appendChild(h('option',{value:row.profile,selected:row.profile===old},`${row.label} · @${row.handle || '?'}${row.reauth_required?' · neu verbinden':''}`))
-          if(!old){const match=rows.find(r=>r.handle.toLowerCase()===channel.handle.replace(/^@/,'').toLowerCase());if(match)profile.value=match.profile}
-          status.textContent=rows.length?'Profil auswählen und Verbindung testen.':'Keine verbundenen Instagram-Profile gefunden. Konto in Upload-Post verbinden.'
+          if (!hasKey || key.value.trim()) await store()
+          const rows=await api.uploadPostProfiles(channel.id);const old=profile.value;clear(profile).appendChild(h('option',{value:''},`${platformName}-Konto auswählen`))
+          for(const row of rows)profile.appendChild(h('option',{value:row.profile,selected:row.profile===old},`${platformName} @${row.handle || '?'} · Upload-Post-Profil: ${row.label}${row.reauth_required?' · neu verbinden':''}`))
+          if(!rows.some(row=>row.profile===old)){const match=rows.find(r=>r.handle.toLowerCase()===channel.handle.replace(/^@/,'').toLowerCase());if(match)profile.value=match.profile}
+          status.textContent=rows.length?`${rows.length} verbundene ${platformName}-Konten gefunden. Konto auswählen und Verbindung testen.`:`Keine verbundenen ${platformName}-Konten gefunden. Konto in Upload-Post verbinden.`
         }finally{button.disabled=false}})},'Key speichern & Profile laden'),
-        field('Upload-Post-Profil',profile,`Das Instagram-Konto muss zu ${channel.handle} passen. Der Profilname beim Anbieter darf anders lauten.`),
-        h('p',{class:'hint'},'Verbindung testen liest nur Profil und Instagram-Konto. Es wird nichts veröffentlicht. Anschließend Medien diesem Kanal zuordnen, Kanal fortsetzen und einen einzelnen Beitrag testen. Einen bisherigen Buffer-Kanal für dasselbe Konto bitte pausieren.'),
+        field(`${platformName}-Konto`,profile,`Das Konto muss zu ${channel.handle} passen. Ein Upload-Post-Profil kann mehrere soziale Netzwerke enthalten. Der angezeigte @Name gehört zu ${platformName}; der Upload-Post-Profilname ist frei wählbar.`),
+        h('p',{class:'hint'},`Beim Test wird das verbundene ${platformName}-Konto geprüft. Anschließend Medien zuordnen, Kanal fortsetzen und einen einzelnen Beitrag testen. Einen bisherigen Kanal für dasselbe Konto bitte pausieren.`),
         status,
         h('div',{class:'row'},
           h('button',{class:'primary',onClick:guard(async e=>{const b=e.currentTarget;b.disabled=true;try{await store();const result=await api.testChannel(channel.id);status.className=result.ok?'okbox':'errbox';status.textContent=result.message;if(result.ok){close();reload()}}finally{b.disabled=false}})},'Speichern & Verbindung testen'),
@@ -393,7 +405,7 @@ export default async function renderChannels() {
   // ------------------------------------------------------------ Anlegen
   function openCreate() {
     modal('Kanal anlegen', (close) => {
-      const platform = h('select', {'aria-label':'Plattform'}, h('option', { value: 'x' }, 'X (Twitter)'), h('option',{value:'telegram'},'Telegram-Kanal'), h('option',{value:'instagram'},'Instagram über Buffer'), h('option',{value:'instagram_upload_post'},'Instagram über Upload-Post · Direktupload'))
+      const platform = h('select', {'aria-label':'Plattform'}, h('option', { value: 'x' }, 'X (Twitter) · direkte API'), h('option',{value:'x_upload_post'},'X (Twitter) über Upload-Post'), h('option',{value:'telegram'},'Telegram-Kanal'), h('option',{value:'instagram'},'Instagram über Buffer'), h('option',{value:'instagram_upload_post'},'Instagram über Upload-Post · Direktupload'))
       const name = h('input', {})
       const handle = h('input', { placeholder: '@sallylarsen' })
       const color = h('input', { type: 'color', value: '#1d9bf0' })
@@ -417,7 +429,7 @@ export default async function renderChannels() {
         appFields.style.display = platform.value === 'x' ? '' : 'none'
         connectHint.style.display = platform.value === 'x' ? '' : 'none'
         schedRow.style.display = platform.value === 'fanvue' ? 'flex' : 'none'
-        appHint.textContent = platform.value === 'instagram_upload_post' ? 'Instagram über Upload-Post: direkter Datei-Upload. Nach dem Anlegen API-Key speichern, Profil auswählen und Verbindung testen. Der Kanal startet pausiert.' : platform.value === 'instagram' ? 'Instagram über Buffer. Nach dem Anlegen Buffer-Key und FTPS-Webspace unter „Buffer & Webspace“ einrichten. Der Kanal startet pausiert.' : platform.value === 'telegram' ? 'Telegram: eigene Beiträge mit eigener Planung. Nach dem Anlegen Bot-Token und Kanal unter Bot-Zugang speichern und Rechte testen. Neue Telegram-Kanäle sind pausiert; automatische Planung ist aus.' : platform.value === 'x'
+        appHint.textContent = ['instagram_upload_post','x_upload_post'].includes(platform.value) ? 'Upload-Post: direkter Datei-Upload. Nach dem Anlegen API-Key speichern, Profil auswählen und Verbindung testen. Der Kanal startet pausiert.' : platform.value === 'instagram' ? 'Instagram über Buffer. Nach dem Anlegen Buffer-Key und FTPS-Webspace unter „Buffer & Webspace“ einrichten. Der Kanal startet pausiert.' : platform.value === 'telegram' ? 'Telegram: eigene Beiträge mit eigener Planung. Nach dem Anlegen Bot-Token und Kanal unter Bot-Zugang speichern und Rechte testen. Neue Telegram-Kanäle sind pausiert; automatische Planung ist aus.' : platform.value === 'x'
           ? 'Bei X gehört zu jeder API-App genau ein Account. Für dieses Profil eine eigene App im Entwicklerportal anlegen und die Zugangsdaten hier eintragen.'
           : 'Die gemeinsame Fanvue-Verbindung wird automatisch mitverwendet. Keine zusätzlichen API-Daten oder Anmeldung nötig. Das Handle muss zum verbundenen Fanvue-Konto gehören.'
         handle.placeholder = platform.value === 'fanvue' ? 'sallylarsen' : '@sallylarsen'
@@ -444,8 +456,10 @@ export default async function renderChannels() {
           onClick: guard(async () => {
             if (!name.value.trim()) { toast.error('Anzeigename fehlt'); return }
             const isX = platform.value === 'x'
-            await api.createChannel({
+            const isUploadX = platform.value === 'x_upload_post'
+            const created = await api.createChannel({
               platform: platform.value === 'instagram_upload_post' ? 'instagram' : platform.value,
+              x_provider: isUploadX ? 'upload_post' : 'direct',
               instagram_provider: platform.value === 'instagram_upload_post' ? 'upload_post' : 'buffer',
               display_name: name.value,
               handle: handle.value,
@@ -461,18 +475,28 @@ export default async function renderChannels() {
               ...(isX ? callback.values() : {}),
               policy: {
                 posts_per_day: ['telegram','instagram','instagram_upload_post'].includes(platform.value) ? 1 : 2, min_gap_minutes: 180, jitter_minutes: 12,
-                max_images_per_post: isX ? 4 : 10,
+                max_images_per_post: isX || isUploadX ? 4 : 10,
                 text_only_ratio: 0.3,
                 allowed_time_windows: [{ dow: [0, 1, 2, 3, 4, 5, 6], from: '09:00', to: '22:00' }],
                 reuse_cooldown_days: 0, phash_min_distance: 6, phash_lookback_posts: 20,
-                daily_api_quota: isX ? 25 : 100,
-                auto_approve: false, auto_retry_on_fail: !['telegram','instagram','instagram_upload_post'].includes(platform.value), allow_recycling: false,
+                daily_api_quota: isX || isUploadX ? 25 : 100,
+                auto_approve: false, auto_retry_on_fail: !['telegram','instagram','instagram_upload_post','x_upload_post'].includes(platform.value), allow_recycling: false,
                 set_handling: null,
                 exclusive_pool_group: null,
               },
             })
-            toast.ok(isX ? 'Kanal angelegt — jetzt verbinden' : platform.value === 'instagram_upload_post' ? 'Instagram-Kanal pausiert angelegt — jetzt Upload-Post-Zugang einrichten' : platform.value === 'instagram' ? 'Instagram-Kanal pausiert angelegt — jetzt Buffer & Webspace einrichten' : 'Telegram-Kanal pausiert angelegt — jetzt Bot-Zugang einrichten')
-            close(); reload()
+            toast.ok(isX ? 'Kanal angelegt — jetzt verbinden' : ['instagram_upload_post','x_upload_post'].includes(platform.value) ? 'Kanal pausiert angelegt — jetzt Upload-Post-Zugang einrichten' : platform.value === 'instagram' ? 'Instagram-Kanal pausiert angelegt — jetzt Buffer & Webspace einrichten' : 'Telegram-Kanal pausiert angelegt — jetzt Bot-Zugang einrichten')
+            close()
+            if (isUploadX || platform.value === 'instagram_upload_post') {
+              if (created.connection_source !== 'upload_post') {
+                toast.error('Der Server hat den Upload-Post-Anbieter nicht übernommen. Bitte Dienst neu starten.')
+              }
+              channels = await api.channels()
+              draw()
+              if (created.connection_source === 'upload_post') await openUploadPost(created)
+            } else {
+              reload()
+            }
           }),
         }, 'Anlegen'),
       )
@@ -489,7 +513,7 @@ export default async function renderChannels() {
       const content = h('select', {}, ...[['mixed','Einzelmedien und Sets zufällig'],['images','Nur Einzelbilder und Einzelvideos'],['sets','Nur Sets']].map(([value,label]) => h('option',{value,selected:value===channel.telegram_content},label)))
       const name = h('input', { value: channel.display_name, maxLength: 120, autocomplete: 'off', 'aria-label': 'Anzeigename' })
       const color = h('input', { type: 'color', value: channel.color || '#6366f1' })
-      const callback = channel.platform === 'x' ? callbackEditor(channel) : null
+      const callback = channel.platform === 'x' && channel.x_provider !== 'upload_post' ? callbackEditor(channel) : null
       const numField = (key, label, hint, step = '1') => {
         const inp = h('input', { type: 'number', step, value: p[key] })
         inp.addEventListener('input', () => { p[key] = Number(inp.value) })
@@ -543,7 +567,7 @@ export default async function renderChannels() {
           field('Farbe im Kalender', color),
           field('Persona', personaSel),
         ),
-        channel.platform === 'telegram' ? h('div',{class:'hint'},'Telegram: eigener Zeitplan, eigene Persona, eigene Medienzuordnung. Text 4096 / Caption 1024 Zeichen; Album 2–10 Medien. JPEG/PNG und H.264/AAC-MP4; keine automatischen Wiederholungen bei Telegram. Bot-Zugang separat verwalten.') : channel.platform === 'instagram' ? h('div',{class:'hint'},channel.instagram_provider === 'upload_post' ? 'Instagram über Upload-Post: lokale Planung, direkter Datei-Upload, Bilder/Karussells oder einzelne Videos als Reel. Verbindung unter „Upload-Post-Zugang“ verwalten.' : 'Instagram über Buffer: lokale Planung, Bilder/Karussells oder einzelne Videos als Reel. Verbindung unter „Buffer & Webspace“ verwalten.') : callback ? callback.node : h('div', { class: 'okbox' }, 'Fanvue verwendet die gemeinsame Verbindung. ', h('a', { href: '/settings/shared?section=autochat#fanvue' }, 'Callback-Adresse in den gemeinsamen Einstellungen ändern.')),
+        channel.platform === 'telegram' ? h('div',{class:'hint'},'Telegram: eigener Zeitplan, eigene Persona, eigene Medienzuordnung. Text 4096 / Caption 1024 Zeichen; Album 2–10 Medien. JPEG/PNG und H.264/AAC-MP4; keine automatischen Wiederholungen bei Telegram. Bot-Zugang separat verwalten.') : channel.platform === 'instagram' ? h('div',{class:'hint'},channel.instagram_provider === 'upload_post' ? 'Instagram über Upload-Post: lokale Planung, direkter Datei-Upload, Bilder/Karussells oder einzelne Videos als Reel. Verbindung unter „Upload-Post-Zugang“ verwalten.' : 'Instagram über Buffer: lokale Planung, Bilder/Karussells oder einzelne Videos als Reel. Verbindung unter „Buffer & Webspace“ verwalten.') : channel.x_provider === 'upload_post' ? h('div',{class:'hint'},'X über Upload-Post: Text, bis zu vier Bilder oder ein MP4-Video. Upload-Post entfernt anklickbare Links aus X-Beiträgen. Zugang unter „Upload-Post-Zugang“ verwalten.') : callback ? callback.node : h('div', { class: 'okbox' }, 'Fanvue verwendet die gemeinsame Verbindung. ', h('a', { href: '/settings/shared?section=autochat#fanvue' }, 'Callback-Adresse in den gemeinsamen Einstellungen ändern.')),
         h('div', { class: 'grid c3' },
           numField('posts_per_day', 'Posts pro Tag', null, '0.5'),
           numField('min_gap_minutes', 'Mindestabstand (Min.)'),
@@ -572,7 +596,7 @@ export default async function renderChannels() {
             'Aus: neue Posts liegen als „zu prüfen" im Kalender und gehen erst nach Ihrer '
             + 'Freigabe raus. An: sie gehen direkt in „geplant". Posts ohne Text bleiben '
             + 'in jedem Fall zur Prüfung liegen.'),
-          ['telegram','instagram'].includes(channel.platform) ? null : check('auto_retry_on_fail', 'Bei Fehlschlag erneut versuchen'),
+          (['telegram','instagram'].includes(channel.platform) || channel.x_provider === 'upload_post') ? null : check('auto_retry_on_fail', 'Bei Fehlschlag erneut versuchen'),
           check('allow_recycling', 'Recycling erlauben'),
         ),
         h('label', { class: 'lbl', style: { marginTop: '14px' } }, 'Wasserzeichen'),

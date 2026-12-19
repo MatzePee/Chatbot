@@ -220,7 +220,8 @@ def _request(method: str, path: str, *, params: dict | None = None,
         if resp.status_code == 401 and _retry:
             # Token evtl. abgelaufen -> einmal erneuern und wiederholen
             _refresh_token()
-            return _request(method, path, params=params, json_body=json_body, _retry=False)
+            return _request(method, path, params=params, json_body=json_body, _retry=False,
+                            _attempts=_attempts)
         if resp.status_code == 429:
             retry_after = int(resp.headers.get("Retry-After", "5"))
             db.log("warn", "system", f"Rate-Limit erreicht, warte {retry_after}s")
@@ -247,6 +248,39 @@ def _request(method: str, path: str, *, params: dict | None = None,
 # ------------------------------------------------------------------- API calls
 def get_me() -> dict[str, Any]:
     return _request("GET", "/users/me").json()
+
+
+def _post_pages(path: str, **filters: Any):
+    cursors = set()
+    params = {"size": 50, **filters}
+    while True:
+        page = _request("GET", path, params=params).json()
+        if not isinstance(page, dict) or not isinstance(page.get("data"), list) or "nextCursor" not in page:
+            raise FanvueError(502, "Ungültige Fanvue-Antwort bei der Kommentarabfrage")
+        yield page["data"]
+        cursor = page["nextCursor"]
+        if cursor is None:
+            return
+        if not isinstance(cursor, str) or not cursor or cursor in cursors:
+            raise FanvueError(502, "Ungültiger Fanvue-Paginierungscursor")
+        cursors.add(cursor)
+        params["cursor"] = cursor
+
+
+def list_post_pages():
+    return _post_pages("/v1/posts", includeUnpublished="false")
+
+
+def list_comment_pages(post_uuid: str):
+    return _post_pages(f"/v1/posts/{post_uuid}/comments")
+
+
+def create_post_comment(post_uuid: str, text: str) -> None:
+    # Ein Timeout kann nach erfolgreichem Erstellen auftreten. Kein Netzwerk-Retry.
+    response = _request("POST", f"/v1/posts/{post_uuid}/comments",
+                        json_body={"text": text}, _retry=False, _attempts=1)
+    if response.status_code != 201:
+        raise FanvueError(502, "Fanvue hat die Veröffentlichung nicht bestätigt")
 
 
 def account_uuid() -> str:

@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% block title %}Fanvue Kommentare · MP CreatorStudio{% endblock %}
+{% block content %}
+<h1>Fanvue Kommentare</h1>
+{% if saved %}<p class="card ok" role="status">Einstellungen gespeichert.</p>{% endif %}
+
+<form class="card" method="post" action="/fanvue-comments{% if request.query_params.get('character_id') %}?character_id={{ request.query_params.get('character_id') | urlencode }}{% endif %}">
+  <h2>Automatische Antworten</h2>
+  <p>Der Bot prüft die neuesten Fan-Kommentare auf deinen veröffentlichten Beiträgen. Passende Flirt-Antworten erscheinen als neue Kommentare unter dem jeweiligen Beitrag.</p>
+  <fieldset {% if preview %}disabled{% endif %}>
+    <label class="chk"><input type="checkbox" name="enabled" value="true" {% if comment_settings.enabled %}checked{% endif %}> Antworten automatisch veröffentlichen</label>
+    <label>Prüfintervall in Minuten
+      <input type="number" name="interval" min="1" max="{{ max_interval }}" step="1" required value="{{ comment_settings.interval }}">
+    </label>
+    <label>Anzahl der neuesten Fan-Kommentare pro Prüfung
+      <input type="number" name="limit" min="1" max="{{ max_limit }}" step="1" required value="{{ comment_settings.limit }}">
+    </label>
+    <p class="muted small">Beim Aktivieren können auch bereits vorhandene Fan-Kommentare eine Antwort erhalten. Eine Fanvue-Verbindung und ein laufender AutoChat sind erforderlich.</p>
+    <button type="submit">Speichern</button>
+  </fieldset>
+</form>
+
+<section class="card">
+  <h2>Verlauf</h2>
+  {% if comment_settings.enabled and not connected %}<p>Fanvue ist nicht verbunden.</p>
+  {% elif comment_settings.enabled and not running %}<p>AutoChat ist pausiert.</p>{% endif %}
+  {% if comment_status.last_check %}<p>Letzte Prüfung am {{ comment_status.last_check | message_time }}</p>{% endif %}
+  {% if comment_status.error %}<p role="status">Letzte Prüfung fehlgeschlagen ({{ comment_status.error }}). Details stehen in den Logs.</p>{% endif %}
+  {% if replies %}
+  {% set labels = {'posted':'Veröffentlicht', 'rejected':'Von Fanvue abgelehnt', 'unconfirmed':'Veröffentlichung unbestätigt'} %}
+  <div class="table-scroll" tabindex="0" role="region" aria-label="Veröffentlichungsverlauf">
+    <table class="logs">
+      <thead><tr><th>Zeitpunkt</th><th>Antwort</th><th>Status</th>{% if fanvue_post_base %}<th>Beitrag</th>{% endif %}</tr></thead>
+      <tbody>
+      {% for reply in replies %}
+        <tr>
+          <td class="nowrap">{{ reply.created_at | message_time }}</td>
+          <td>{{ reply.text }}</td>
+          <td>{{ labels[reply.status] }}</td>
+          {% if fanvue_post_base %}<td><a href="{{ fanvue_post_base }}{{ reply.post_uuid }}" target="_blank" rel="noopener noreferrer">Auf Fanvue öffnen</a></td>{% endif %}
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}<p class="muted">Bisher keine Antworten im Verlauf.</p>{% endif %}
+</section>
+{% endblock %}

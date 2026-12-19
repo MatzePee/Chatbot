@@ -7,8 +7,15 @@ zurück, das seine Antwort anders verpackt.
 """
 from __future__ import annotations
 
-import pytest
+import json
+from unittest.mock import AsyncMock, Mock
 
+import httpx
+import pytest
+import respx
+
+from app.llm_providers import VENICE_BASE_URL
+from autoposter.services import llm
 from autoposter.services.llm import (
     _extract_json,
     content_of,
@@ -97,3 +104,34 @@ def test_extract_json_vertraegt_none():
 def test_extract_json_aus_codeblock():
     roh = 'Hier:\n```json\n{"variants":[{"text":"hi"}]}\n```\n'
     assert _extract_json(roh)["variants"][0]["text"] == "hi"
+
+
+@pytest.mark.asyncio
+async def test_autopost_retries_venice_caption_without_rejected_penalties(monkeypatch):
+    monkeypatch.setattr(llm, "provider_key", lambda provider: "venice-test-key")
+    monkeypatch.setattr(llm, "_post_model", lambda field, provider: "venice-fallback")
+    monkeypatch.setattr(llm, "_shared_post_setting", lambda field: 1)
+    monkeypatch.setattr(llm, "monthly_cost", AsyncMock(return_value=0))
+    store = Mock(flush=AsyncMock())
+    with respx.mock() as routes:
+        route = routes.post(VENICE_BASE_URL + "/chat/completions").mock(side_effect=[
+            httpx.Response(400, json={
+                "error": "Invalid request parameters",
+                "details": {
+                    "frequency_penalty": {"_errors": ["frequency_penalty is not supported by this model"]},
+                    "presence_penalty": {"_errors": ["presence_penalty is not supported by this model"]},
+                },
+            }),
+            httpx.Response(200, json={"choices": [{"message": {"content": "Hallo"}}]}),
+        ])
+        result = await llm.llm._call(
+            store, task="caption", model="venice-caption", provider="venice",
+            messages=[{"role": "user", "content": "Schreibe eine Bildunterschrift."}],
+            frequency_penalty=0.5, presence_penalty=0.4, no_reasoning=True,
+        )
+        first, retry = [json.loads(call.request.content) for call in route.calls]
+        assert first.pop("frequency_penalty") == 0.5
+        assert first.pop("presence_penalty") == 0.4
+        assert retry == first
+        assert result["_model"] == "venice-caption"
+        store.flush.assert_awaited_once()

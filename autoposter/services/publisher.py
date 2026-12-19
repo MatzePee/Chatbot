@@ -23,6 +23,7 @@ from autoposter.models import (
     PostingPolicy,
 )
 from autoposter.services import credentials as cred_service
+from autoposter.services import upload_post
 from autoposter.services import lifecycle, media as media_service, notify, planner, watermark
 
 
@@ -128,7 +129,7 @@ async def _upload_all(
 
 async def split_thread_if_needed(db: AsyncSession, post: Post, channel: Channel) -> List[Post]:
     """Bildersets mit mehr Bildern als die Plattform erlaubt als Self-Thread zerlegen."""
-    if channel.platform in ("telegram", "instagram"):
+    if channel.platform == "telegram" or await upload_post.uses_delivery(db, channel):
         return [post]  # Reject over-limit albums as one post, never partial threads.
     limits = get_adapter(channel.platform).limits()
     asset_ids = [str(a) for a in (post.media_asset_ids or [])]
@@ -193,10 +194,11 @@ async def publish_post(
         db.add(post)
         return False, post.error_message
 
-    if channel.platform == "instagram":
+    uses_delivery = await upload_post.uses_delivery(db, channel)
+    if uses_delivery:
         from autoposter.services import buffer_channels
         if buffer_channels.locked(post):
-            return False, "Instagram-Versand läuft oder ist unklar. Status prüfen; nicht erneut senden."
+            return False, "Externer Versand läuft oder ist unklar. Status prüfen; nicht erneut senden."
     if channel.platform == "telegram" and (post.generation_meta or {}).get("telegram_delivery", {}).get("state") in ("pending", "uncertain"):
         return False, "Telegram-Versand unklar; vor weiteren Aktionen Zielkanal manuell prüfen. Nicht erneut senden."
 
@@ -215,9 +217,8 @@ async def publish_post(
         post.generation_meta = pending_meta
         await db.commit()  # Claim before any preflight/status/metadata write, including stale sessions.
 
-    if channel.platform == "instagram" and not settings.dry_run:
+    if uses_delivery and not settings.dry_run:
         original = dict(post.generation_meta or {})
-        from autoposter.services import upload_post
         provider = await upload_post.provider(db, channel)
         delivery = {**original.get("buffer_delivery", {}), "state": "preparing", "provider": provider}
         if provider == "upload_post":
@@ -229,16 +230,16 @@ async def publish_post(
             .values(generation_meta=claimed).execution_options(synchronize_session=False))
         if claim.rowcount != 1:
             await db.rollback()
-            return False, "Instagram-Versand bereits beansprucht."
+            return False, "Externer Versand bereits beansprucht."
         post.generation_meta = claimed
         await db.commit()
     issues = await planner.preflight(db, post)
     blocking = [i for i in issues if i["level"] == "error"]
-    if blocking and (not force or channel.platform == "instagram"):
+    if blocking and (not force or uses_delivery):
         post.status = PostStatus.failed.value
         post.error_message = "; ".join(i["message"] for i in blocking)[:900]
         post.generation_meta = {**(post.generation_meta or {}), "preflight_failure": True}
-        if channel.platform == "instagram":
+        if uses_delivery:
             post.generation_meta = {**post.generation_meta, "buffer_delivery": {**post.generation_meta.get("buffer_delivery", {}), "state": "rejected"}}
         if channel.platform == "telegram":
             post.generation_meta = {**post.generation_meta,"telegram_delivery":{"state":"rejected"}}
@@ -260,7 +261,7 @@ async def publish_post(
     if channel.quota_used_today >= policy.daily_api_quota and not force:
         if channel.platform == "telegram":
             post.generation_meta = {**(post.generation_meta or {}),"telegram_delivery":{"state":"rejected"}}
-        if channel.platform == "instagram":
+        if uses_delivery:
             post.generation_meta = {**(post.generation_meta or {}), "buffer_delivery": {**(post.generation_meta or {}).get("buffer_delivery", {}), "state": "rejected"}}
         post.error_message = "Tageskontingent des Kanals erschöpft"
         post.scheduled_at = datetime.now(timezone.utc) + timedelta(hours=6)
@@ -310,11 +311,10 @@ async def publish_post(
     # ---------------- Echter Versand ---------------- #
     try:
         cred = await cred_service.get_valid_credentials(db, channel)
-        if channel.platform == "instagram":
+        if uses_delivery:
             if cred.raw_meta.get("provider") == "upload_post":
-                from autoposter.services import upload_post
                 from autoposter.adapters.upload_post import UploadPostAdapter
-                adapter = UploadPostAdapter()
+                adapter = UploadPostAdapter(channel.platform)
                 refs = await upload_post.prepare(db, post, channel, cred, assets)
             else:
                 from autoposter.services import buffer_storage
@@ -349,7 +349,7 @@ async def publish_post(
             post.generation_meta = {**(post.generation_meta or {}), "telegram_delivery": {"state":"uncertain" if uncertain else "rejected", "message_ids":getattr(exc,"confirmed",[])}}
             if uncertain:
                 attempt.outcome = "uncertain"
-        if channel.platform == "instagram":
+        if uses_delivery:
             from autoposter.adapters.buffer import BufferUncertain
             post.generation_meta = {**(post.generation_meta or {}), "buffer_delivery": {
                 **(post.generation_meta or {}).get("buffer_delivery", {}),
@@ -368,7 +368,7 @@ async def publish_post(
                 entity_id=str(channel.id),
             )
 
-        if exc.retryable and post.attempt_count < 5 and channel.platform != "instagram":
+        if exc.retryable and post.attempt_count < 5 and not uses_delivery:
             delay = exc.retry_after or 60 * post.attempt_count
             post.status = PostStatus.scheduled.value
             post.scheduled_at = datetime.now(timezone.utc) + timedelta(seconds=delay)
@@ -397,8 +397,8 @@ async def publish_post(
         if channel.platform == "telegram":
             exc = RuntimeError("Telegram: unerwarteter Fehler; Versand unklar. Zielkanal manuell prüfen; nicht erneut senden.")
             post.generation_meta = {**(post.generation_meta or {}), "telegram_delivery":{"state":"uncertain"}}
-        if channel.platform == "instagram":
-            exc = RuntimeError("Instagram: unerwarteter Fehler. Status beim Anbieter prüfen; nicht erneut senden.")
+        if uses_delivery:
+            exc = RuntimeError("Externer Versand: unerwarteter Fehler. Status beim Anbieter prüfen; nicht erneut senden.")
             post.generation_meta = {**(post.generation_meta or {}), "buffer_delivery": {
                 **(post.generation_meta or {}).get("buffer_delivery", {}), "state": "uncertain"}}
         attempt.finished_at = datetime.now(timezone.utc)
@@ -414,14 +414,14 @@ async def publish_post(
         )
         return False, post.error_message
 
-    if channel.platform == "instagram":
+    if uses_delivery:
         from autoposter.services import buffer_channels
         post.external_post_id = outcome.external_post_id
         post.status = PostStatus.publishing.value
         post.generation_meta = {**(post.generation_meta or {}), "buffer_delivery": {
             **(post.generation_meta or {}).get("buffer_delivery", {}), "state": "queued"}}
         provider_name = "Upload-Post" if cred.raw_meta.get("provider") == "upload_post" else "Buffer"
-        post.error_message = f"An {provider_name} übergeben – Instagram-Bestätigung steht aus."
+        post.error_message = f"An {provider_name} übergeben – Bestätigung steht aus."
         attempt.finished_at = datetime.now(timezone.utc)
         attempt.outcome = "upload_post_accepted" if provider_name == "Upload-Post" else "buffer_accepted"
         attempt.http_status = outcome.http_status
@@ -489,7 +489,7 @@ async def retry_failed(db: AsyncSession, hours: int = 2) -> int:
             await db.execute(select(Channel).where(Channel.id == post.channel_id))
         ).scalar_one_or_none()
         policy = channel.policy if channel else None
-        if channel and channel.platform in ("telegram", "instagram"):
+        if channel and (channel.platform == "telegram" or await upload_post.uses_delivery(db, channel)):
             continue  # No Bot API idempotency/readback; retries require deliberate review.
         if not policy or not policy.auto_retry_on_fail or post.attempt_count >= 3:
             continue

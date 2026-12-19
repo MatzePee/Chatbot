@@ -38,8 +38,10 @@ def request_allowed(request):
     if request.method in ('GET', 'HEAD'):
         if host == 'api.fanvue.com':
             return not any(k.lower() == 'markasread' and v.lower() != 'false' for k, v in url.params.multi_items())
+        if host == 'api.venice.ai':
+            return url.path.rstrip('/') == '/api/v1/models'
         return host in ('api.x.com', 'api.twitter.com', 'openrouter.ai')
-    return (host == 'openrouter.ai' and request.method == 'POST'
+    return (host in ('openrouter.ai', 'api.venice.ai') and request.method == 'POST'
             and url.path.rstrip('/') == '/api/v1/chat/completions')
 
 

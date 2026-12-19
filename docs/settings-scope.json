@@ -1438,6 +1438,13 @@
     }
   },
   "autochat_additional_keys": {
+    "fanvue_comment_settings": {
+      "scope": "character",
+      "references": [
+        "app/fanvue_comments.py:settings",
+        "app/main.py:save_fanvue_comments"
+      ]
+    },
     "doku_markdown": {
       "scope": "installation",
       "references": [

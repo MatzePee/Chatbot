@@ -1,6 +1,9 @@
 """Explicit infrastructure scope. Account credentials and content never inherit."""
 # Task names remain distinct: chat vision is NOT post vision.
-GLOBAL_AI_KEYS = frozenset({
+from .llm_providers import VENICE_MODELS
+
+GLOBAL_AI_KEYS = frozenset(VENICE_MODELS.values()) | frozenset({
+    'llm_provider', 'venice_api_key',
     'openrouter_api_key', 'vision_api_key', 'openrouter_model', 'classifier_model',
     'ppv_caption_model', 'vision_model', 'memory_model', 'temperature', 'max_tokens',
     'reasoning_mode', 'generation_retries', 'generation_retry_delay',
@@ -22,7 +25,7 @@ GLOBAL_TECHNICAL_KEYS = frozenset({
 
 
 GLOBAL_TECHNICAL_SECRET_KEYS = frozenset({
-    'openrouter_api_key', 'vision_api_key', 'github_token', 'telegram_bot_token',
+    'openrouter_api_key', 'vision_api_key', 'venice_api_key', 'github_token', 'telegram_bot_token',
 })
 
 

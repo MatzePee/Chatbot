@@ -1,4 +1,4 @@
-"""OpenRouter-Client mit Persona-Prompting, JSON-Zwang und Kostenbremse."""
+"""LLM-Client mit Persona-Prompting, JSON-Ausgaben und Kostenbremse."""
 from __future__ import annotations
 
 import base64
@@ -15,6 +15,10 @@ import httpx
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import db as chat_db
+from app.llm_providers import (
+    PROVIDERS, VENICE_BASE_URL, VENICE_MODELS, active_provider, venice_payload,
+)
 from autoposter.config import settings
 from autoposter.models import LlmUsage, Persona, PersonaExample, Post, PostStatus
 from autoposter.services import rhythm
@@ -364,93 +368,127 @@ def build_system_prompt(persona: Optional[Persona], platform: str, *, with_image
 # --------------------------------------------------------------------------- #
 # Modellkatalog und Verbindungstest
 # --------------------------------------------------------------------------- #
-_models_cache: Dict[str, Any] = {"fetched_at": 0.0, "models": []}
+_models_cache: Dict[str, tuple[float, list]] = {}
 MODELS_TTL = 3600.0
 
 
-async def list_models(db: AsyncSession, *, refresh: bool = False) -> Dict[str, Any]:
-    """Modelle bei OpenRouter abfragen. Ohne Schlüssel geht es auch – der
-    Katalog ist öffentlich –, dann fehlen nur die persönlichen Preise."""
+def provider_key(provider: str) -> str:
+    if provider == "venice":
+        return chat_db.get_setting("venice_api_key", "")
+    return _shared_post_setting("openrouter_api_key")
+
+
+def _base_url(provider: str) -> str:
+    return VENICE_BASE_URL if provider == "venice" else settings.openrouter_base_url.rstrip("/")
+
+
+def _post_model(field: str, provider: str) -> str:
+    if provider == "venice":
+        return chat_db.get_setting(VENICE_MODELS[field], "")
+    return _shared_post_setting(field)
+
+
+def _shared_post_setting(field: str):
+    present, value = chat_db.technical_setting(field)
+    return value if present else cfg(field)
+
+
+def _cost_usd(payload: dict, provider: str) -> float:
+    if provider == "venice":
+        return float((payload.get("cost") or {}).get("usd") or 0)
+    usage = payload.get("usage") or {}
+    return float(usage.get("total_cost", usage.get("cost")) or 0)
+
+
+async def list_models(db: Optional[AsyncSession] = None, *, refresh: bool = False,
+                      provider: str = "openrouter") -> Dict[str, Any]:
+    """Liest die öffentlichen Textmodell-Kataloge getrennt je Anbieter."""
     import time
+    from app.preview import PreviewNetworkBlocked
 
-    if not refresh and _models_cache["models"] and time.time() - _models_cache["fetched_at"] < MODELS_TTL:
-        return {"models": _models_cache["models"], "cached": True}
+    fetched_at, cached = _models_cache.get(provider, (0.0, []))
+    if not refresh and cached and time.monotonic() - fetched_at < MODELS_TTL:
+        return {"models": cached, "cached": True}
 
-    base = settings.openrouter_base_url.rstrip("/")
-    headers = {}
-    key = cfg("openrouter_api_key")
-    if key:
-        headers["Authorization"] = "Bearer {}".format(key)
-
+    venice = provider == "venice"
+    params = {"type": "text"} if venice else {}
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
-            resp = await client.get(f"{base}/models", headers=headers)
-            if resp.status_code >= 400:
-                return {"models": [], "error": f"OpenRouter {resp.status_code}: {resp.text[:200]}"}
-            data = resp.json().get("data", [])
-    except httpx.HTTPError as exc:
-        return {"models": [], "error": f"OpenRouter nicht erreichbar: {exc}"}
+        async with httpx.AsyncClient(timeout=httpx.Timeout(15.0)) as client:
+            resp = await client.get(f"{_base_url(provider)}/models", params=params)
+            resp.raise_for_status()
+            data = resp.json()["data"]
+            if not isinstance(data, list):
+                raise ValueError("Invalid model catalog")
+    except (httpx.HTTPError, PreviewNetworkBlocked, KeyError, TypeError, ValueError):
+        return {"models": [], "error": f"Modellliste von {PROVIDERS[provider]} nicht verfügbar."}
 
     models = []
     for entry in data:
-        pricing = entry.get("pricing") or {}
-        models.append(
-            {
-                "id": entry.get("id"),
-                "name": entry.get("name") or entry.get("id"),
+        if not isinstance(entry, dict) or not entry.get("id"):
+            continue
+        model_id = entry["id"]
+        if venice:
+            spec = entry.get("model_spec") or {}
+            if spec.get("offline") or entry.get("type", "text") != "text":
+                continue
+            pricing = spec.get("pricing") or {}
+            model = {
+                "name": spec.get("name") or model_id,
+                "context_length": spec.get("availableContextTokens"),
+                "prompt_price": (pricing.get("input") or {}).get("usd"),
+                "completion_price": (pricing.get("output") or {}).get("usd"),
+                "vision": bool((spec.get("capabilities") or {}).get("supportsVision")),
+            }
+        else:
+            pricing = entry.get("pricing") or {}
+            model = {
+                "name": entry.get("name") or model_id,
                 "context_length": entry.get("context_length"),
                 "prompt_price": pricing.get("prompt"),
                 "completion_price": pricing.get("completion"),
-                # Grobe Einordnung, damit die Auswahl im UI filterbar bleibt.
-                "vision": "image" in str(
-                    (entry.get("architecture") or {}).get("input_modalities", "")
-                ).lower()
-                or "vision" in str(entry.get("id", "")).lower(),
-                "free": str(pricing.get("prompt", "1")) in ("0", "0.0", "-1"),
+                "vision": "image" in ((entry.get("architecture") or {}).get("input_modalities") or [])
+                or "vision" in model_id.lower(),
             }
-        )
-    models.sort(key=lambda m: str(m["id"]))
-    _models_cache["models"] = models
-    _models_cache["fetched_at"] = time.time()
+        model["id"] = model_id
+        model["free"] = all(str(model[key]) in ("0", "0.0") for key in ("prompt_price", "completion_price"))
+        models.append(model)
+    models.sort(key=lambda model: (model["name"].casefold(), model["id"]))
+    _models_cache[provider] = (time.monotonic(), models)
     return {"models": models, "cached": False}
 
 
-async def test_connection(db: AsyncSession, *, model: Optional[str] = None) -> Dict[str, Any]:
+async def test_connection(db: Optional[AsyncSession] = None, *, model: Optional[str] = None,
+                          provider: str = "openrouter") -> Dict[str, Any]:
     """Kurzer Live-Test: Schlüssel gültig? Modell antwortet?"""
-    key = cfg("openrouter_api_key")
+    from app.preview import PreviewNetworkBlocked
+    key = provider_key(provider)
     if not key:
         return {"ok": False, "message": "Kein API-Schlüssel hinterlegt."}
 
-    chosen = model or cfg("openrouter_model_text")
-    base = settings.openrouter_base_url.rstrip("/")
+    chosen = model or _post_model("openrouter_model_text", provider)
+    body = {
+        "model": chosen,
+        "messages": [{"role": "user", "content": "Antworte nur mit: OK"}],
+        "max_tokens": 64,
+        "temperature": 0,
+    }
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(60.0)) as client:
-            resp = await client.post(
-                f"{base}/chat/completions",
-                headers={
-                    "Authorization": "Bearer {}".format(key),
-                    "HTTP-Referer": cfg("public_base_url"),
-                    "X-Title": "AutoPoster",
-                    "Content-Type": "application/json",
-                },
-                content=json.dumps(
-                    {
-                        "model": chosen,
-                        "messages": [{"role": "user", "content": "Antworte nur mit: OK"}],
-                        "max_tokens": 5,
-                        "temperature": 0,
-                    }
-                ),
-            )
-    except httpx.HTTPError as exc:
-        return {"ok": False, "message": f"Netzwerkfehler: {exc}"}
+            resp = await client.post(f"{_base_url(provider)}/chat/completions",
+                                     headers=_headers(provider, key),
+                                     json=venice_payload(body) if provider == "venice" else body)
+    except (httpx.HTTPError, PreviewNetworkBlocked):
+        return {"ok": False, "message": f"{PROVIDERS[provider]} ist nicht erreichbar."}
 
     if resp.status_code == 401:
         return {"ok": False, "message": "Schlüssel wurde abgelehnt (401)."}
     if resp.status_code >= 400:
-        return {"ok": False, "message": f"OpenRouter {resp.status_code}: {resp.text[:200]}"}
+        return {"ok": False, "message": f"{PROVIDERS[provider]} meldet HTTP {resp.status_code}."}
 
-    payload = resp.json()
+    try:
+        payload = resp.json()
+    except ValueError:
+        return {"ok": False, "message": "Ungültige API-Antwort."}
     answer = ""
     try:
         answer = content_of(payload)[:60]
@@ -460,21 +498,20 @@ async def test_connection(db: AsyncSession, *, model: Optional[str] = None) -> D
         "ok": True,
         "model": chosen,
         "message": f"Verbindung steht. Antwort: {answer or '(leer)'}",
-        "cost_usd": float((payload.get("usage") or {}).get("total_cost", 0) or 0),
+        "cost_usd": _cost_usd(payload, provider),
     }
+
+
+def _headers(provider: str, key: str) -> Dict[str, str]:
+    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+    if provider == "openrouter":
+        headers.update({"HTTP-Referer": cfg("public_base_url"), "X-Title": "AutoPoster"})
+    return headers
 
 
 class LlmClient:
     def __init__(self) -> None:
-        self.base = settings.openrouter_base_url.rstrip("/")
-
-    def _headers(self) -> Dict[str, str]:
-        return {
-            "Authorization": "Bearer {}".format(cfg("openrouter_api_key")),
-            "HTTP-Referer": cfg("public_base_url"),
-            "X-Title": "AutoPoster",
-            "Content-Type": "application/json",
-        }
+        self.base = _base_url("openrouter")
 
     async def _call(
         self,
@@ -489,12 +526,21 @@ class LlmClient:
         frequency_penalty: float = 0.0,
         presence_penalty: float = 0.0,
         no_reasoning: bool = False,
+        provider: Optional[str] = None,
     ) -> Dict[str, Any]:
-        if not cfg("openrouter_api_key"):
-            raise RuntimeError("OPENROUTER_API_KEY ist nicht gesetzt")
-        if await monthly_cost(db) >= cfg("openrouter_monthly_budget_usd"):
+        provider = provider or active_provider()
+        key = provider_key(provider)
+        if not key:
+            raise RuntimeError(f"Kein API-Schlüssel für {PROVIDERS[provider]} hinterlegt")
+        if not model:
+            raise RuntimeError(f"Kein Modell für diese Aufgabe bei {PROVIDERS[provider]} ausgewählt")
+        base = VENICE_BASE_URL if provider == "venice" else self.base
+        url = f"{base}/chat/completions"
+        headers = _headers(provider, key)
+        budget = _shared_post_setting("openrouter_monthly_budget_usd")
+        if await monthly_cost(db) >= budget:
             raise BudgetExceeded(
-                "Monatsbudget von {} USD ausgeschöpft".format(cfg("openrouter_monthly_budget_usd"))
+                f"Monatsbudget von {budget} USD ausgeschöpft"
             )
 
         body: Dict[str, Any] = {
@@ -518,41 +564,45 @@ class LlmClient:
         if no_reasoning:
             body["reasoning"] = {"effort": "none", "exclude": True}
 
-        models_to_try = [model, cfg("openrouter_model_fallback")]
+        fallback = _post_model("openrouter_model_fallback", provider)
+        models_to_try = [model, fallback] if fallback and fallback != model else [model]
         last_error: Optional[Exception] = None
 
         from autoposter.services.runtime import guard_generation_request
         async with httpx.AsyncClient(timeout=httpx.Timeout(settings.llm_timeout_seconds),
                                      event_hooks={'request': [guard_generation_request]}) as client:
             for candidate in models_to_try:
-                body["model"] = candidate
+                candidate_body = {**body, "model": candidate}
                 try:
-                    resp = await client.post(
-                        f"{self.base}/chat/completions",
-                        headers=self._headers(),
-                        content=json.dumps(body),
-                    )
-                    # Bei manchen Modellen ist das Denken Pflicht; die lehnen
-                    # „effort: none" mit 400 ab. Dann ohne den Wunsch erneut
-                    # fragen, statt den Kanal ganz ausfallen zu lassen.
-                    if (
-                        resp.status_code == 400
-                        and "reasoning" in body
-                        and re.search(r"reason|effort|think", resp.text, re.I)
-                    ):
-                        logger.info(
-                            "%s verlangt Denkmodus – zweiter Versuch ohne Abschaltung",
-                            candidate,
-                        )
-                        retry_body = {k: v for k, v in body.items() if k != "reasoning"}
+                    while True:
+                        request_body = venice_payload(candidate_body) if provider == "venice" else candidate_body
                         resp = await client.post(
-                            f"{self.base}/chat/completions",
-                            headers=self._headers(),
-                            content=json.dumps(retry_body),
+                            url,
+                            headers=headers,
+                            content=json.dumps(request_body),
                         )
+                        if resp.status_code != 400:
+                            break
+
+                        rejected = []
+                        if provider == "venice":
+                            error = resp.text.lower()
+                            rejected = [
+                                field for field in ("frequency_penalty", "presence_penalty")
+                                if field in candidate_body and f"{field} is not supported" in error
+                            ]
+                        # Manche Modelle verlangen ihren Denkmodus.
+                        if "reasoning" in candidate_body and re.search(r"reason|effort|think", resp.text, re.I):
+                            rejected.append("reasoning")
+                        if not rejected:
+                            break
+
+                        logger.info("%s: AutoPost-Anfrage erneut ohne %s", candidate, ", ".join(rejected))
+                        for field in rejected:
+                            del candidate_body[field]
                     if resp.status_code >= 400:
                         last_error = RuntimeError(
-                            f"OpenRouter {resp.status_code}: {resp.text[:300]}"
+                            f"{PROVIDERS[provider]} meldet HTTP {resp.status_code}: {resp.text[:300]}"
                         )
                         continue
                     payload = resp.json()
@@ -561,7 +611,7 @@ class LlmClient:
                     continue
 
                 usage = payload.get("usage", {}) or {}
-                cost = float(usage.get("total_cost", 0) or 0)
+                cost = _cost_usd(payload, provider)
                 db.add(
                     LlmUsage(
                         model=candidate,
@@ -576,12 +626,13 @@ class LlmClient:
                 payload["_cost"] = cost
                 return payload
 
-        raise RuntimeError(f"OpenRouter nicht erreichbar: {last_error}")
+        raise RuntimeError(f"{PROVIDERS[provider]} nicht erreichbar: {last_error}")
 
     # ------------------------------------------------------------------ #
     async def translate_german(self, db: AsyncSession, text: str) -> str:
+        provider = active_provider()
         payload = await self._call(
-            db, task="translate_de", model=cfg("openrouter_model_text"),
+            db, task="translate_de", model=_post_model("openrouter_model_text", provider), provider=provider,
             temperature=0, max_tokens=4096, json_mode=False, no_reasoning=True,
             messages=[
                 {"role": "system", "content": (
@@ -603,10 +654,11 @@ class LlmClient:
 
     async def describe_image(self, db: AsyncSession, image_bytes: bytes, mime: str) -> Dict[str, Any]:
         data_url = f"data:{mime};base64,{base64.b64encode(image_bytes).decode()}"
+        provider = active_provider()
         payload = await self._call(
             db,
             task="vision_describe",
-            model=cfg("openrouter_model_vision"),
+            model=_post_model("openrouter_model_vision", provider), provider=provider,
             temperature=0.2,
             max_tokens=400,
             messages=[
@@ -759,16 +811,17 @@ class LlmClient:
         # dasselbe entscheiden sollen, laufen früher oder später auseinander.
         with_image = has_image
         task = "caption" if with_image else "text_post"
-        chosen_model = cfg(
-            "openrouter_model_caption" if with_image else "openrouter_model_text"
+        provider = active_provider()
+        chosen_model = _post_model(
+            "openrouter_model_caption" if with_image else "openrouter_model_text", provider
         )
-        if persona and persona.model_override:
+        if persona and persona.model_override and provider == "openrouter":
             chosen_model = persona.model_override
 
         payload = await self._call(
             db,
             task=task,
-            model=chosen_model,
+            model=chosen_model, provider=provider,
             temperature=persona.temperature if persona else 0.9,
             frequency_penalty=0.5,
             presence_penalty=0.4,
@@ -874,10 +927,11 @@ class LlmClient:
     async def generate_alt_text(
         self, db: AsyncSession, description: str
     ) -> str:
+        provider = active_provider()
         payload = await self._call(
             db,
             task="alt_text",
-            model=cfg("openrouter_model_text"),
+            model=_post_model("openrouter_model_text", provider), provider=provider,
             temperature=0.3,
             max_tokens=200,
             messages=[

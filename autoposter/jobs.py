@@ -84,10 +84,10 @@ async def publish_one(post_id: uuid.UUID) -> Dict[str, Any]:
         channel = (
             await db.execute(select(Channel).where(Channel.id == post.channel_id))
         ).scalar_one_or_none()
-        if channel and channel.platform == "instagram":
+        if channel:
             from autoposter.services import buffer_channels
             if buffer_channels.locked(post):
-                return {"ok": False, "message": "Buffer-Versand läuft oder ist unklar; Status prüfen."}
+                return {"ok": False, "message": "Externer Versand läuft oder ist unklar; Status prüfen."}
         if channel:
             await publisher.split_thread_if_needed(db, post, channel)
         # Falls ein Dispatcher den Post bereits auf 'publishing' gesetzt hat.
@@ -227,8 +227,10 @@ async def update_check_cycle() -> Dict[str, Any]:
 # --------------------------------------------------------------------------- #
 async def describe_assets(limit: int = 20) -> Dict[str, Any]:
     """Fehlende KI-Bildbeschreibungen nachziehen (Basis für Captions und Alt-Texte)."""
-    if not settings.openrouter_api_key:
-        return {"skipped": "kein OPENROUTER_API_KEY"}
+    from app.llm_providers import active_provider
+    from autoposter.services.llm import provider_key
+    if not provider_key(active_provider()):
+        return {"skipped": "kein API-Schlüssel für den aktiven KI-Anbieter"}
     async with session_scope() as db:
         assets = (
             await db.execute(

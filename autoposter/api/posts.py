@@ -539,6 +539,8 @@ async def generate(
             "model": result.model,
             "cost_usd": result.cost_usd,
         }
+        if result.variants:
+            post.generation_meta.pop("error", None)
         if not post.body_text and result.variants:
             post.body_text = result.variants[0]["text"]
             post.hashtags = result.variants[0].get("hashtags", [])

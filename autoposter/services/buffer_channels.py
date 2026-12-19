@@ -170,16 +170,18 @@ async def apply_remote(db, post, channel, remote):
             moment = now
         post.published_at = moment
         post.external_url = remote.get("externalLink") or ""
+        if channel.platform == "x" and remote.get("platform_post_id"):
+            post.external_post_id = remote["platform_post_id"]
         post.error_message = ""
         state.update(state="confirmed", cleanup_after=(now + timedelta(days=7)).isoformat())
         await lifecycle.record_usage(db, asset_ids=[uuid.UUID(str(a)) for a in post.media_asset_ids or []], channel_id=channel.id, post_id=post.id)
         channel.last_published_at = moment
         db.add(channel)
-        message = "Auf Instagram veröffentlicht"
+        message = "Auf X veröffentlicht" if channel.platform == "x" else "Auf Instagram veröffentlicht"
     elif remote_state in ("scheduled", "sending"):
         post.status = "publishing"
         state["state"] = "queued"
-        post.error_message = f"An {provider_name} übergeben – Instagram-Bestätigung steht aus."
+        post.error_message = f"An {provider_name} übergeben – Bestätigung steht aus."
         message = post.error_message
     else:
         state["state"] = "remote_error"

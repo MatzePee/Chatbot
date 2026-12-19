@@ -59,7 +59,7 @@ if (hub) {
 
   const aiForm=hub.querySelector('form[action="/settings/shared/ai"]')
   if(aiForm) {
-    const definitions=[['access','Zugänge'],['models','Aufgabenmodelle'],['advanced','Erweiterte Generierung'],['budget','Budget']]
+    const definitions=[['advanced','Erweiterte Generierung'],['budget','Budget']]
     const blocks=new Map()
     for(const [key,title] of definitions) {
       const block=document.createElement(key==='advanced'?'details':'section')
@@ -67,14 +67,13 @@ if (hub) {
       const heading=document.createElement(key==='advanced'?'summary':'h3');heading.textContent=title
       block.append(heading);blocks.set(key,block)
     }
-    const advanced=['temperature','max_tokens','reasoning_mode','generation_retries','generation_retry_delay']
     for(const label of [...aiForm.querySelectorAll(':scope > label')]) {
       const name=label.querySelector('[name]')?.name || ''
-      const key=name.includes('api_key')?'access':name==='openrouter_monthly_budget_usd'?'budget':advanced.includes(name)?'advanced':'models'
+      const key=name==='openrouter_monthly_budget_usd'?'budget':'advanced'
       blocks.get(key).append(label)
     }
     for(const note of [...aiForm.querySelectorAll(':scope > p')])blocks.get('budget').append(note)
-    const save=aiForm.querySelector('button')
+    const save=aiForm.querySelector(':scope > button')
     for(const block of blocks.values())aiForm.insertBefore(block,save)
   }
 
@@ -82,7 +81,7 @@ if (hub) {
   if(styles) {
     async function loadStyles() {
       try {
-        const {default:renderPersonas}=await import('/autoposter/js/pages/personas.js?v=persona-hashtags-20261121-1')
+        const {default:renderPersonas}=await import('/autoposter/js/pages/personas.js?v=llm-providers-1')
         styles.replaceChildren(await renderPersonas())
       } catch(error) {
         const message=document.createElement('p');message.textContent='Post-Stil konnte nicht geladen werden: '+error.message

@@ -12,7 +12,7 @@ export function openPostEditor(post, channels, { onChanged = () => {} } = {}) {
   const maxChars = channel?.platform === 'telegram' ? (post.media_asset_ids?.length ? 1024 : 4096) : channel?.platform === 'x' ? 280 : channel?.platform === 'instagram' ? 2200 : 5000
 
   const bufferDelivery = post.generation_meta?.buffer_delivery
-  const uploadPost = (bufferDelivery?.provider || channel?.instagram_provider) === 'upload_post'
+  const uploadPost = (bufferDelivery?.provider || channel?.connection_source) === 'upload_post'
   const providerName = uploadPost ? 'Upload-Post' : 'Buffer'
   const bufferLocked = ['preparing','uploading','pending','queued','uncertain','remote_error'].includes(bufferDelivery?.state)
   modal(`Post — ${channel ? channel.display_name : ''}`, (close) => {
@@ -155,7 +155,7 @@ export function openPostEditor(post, channels, { onChanged = () => {} } = {}) {
       h('div', {},
         mediaBox,
         bufferDelivery ? h('div',{class:bufferLocked?'warnbox':'hint',style:{display:'flex',flexDirection:'column',alignItems:'stretch',gap:'10px'}},
-          `Instagram über ${providerName} · ` + ({preparing:'Versand vorbereitet',uploading:'Medien werden übertragen',pending:'Übermittlung läuft/unklar – Status prüfen',queued:'Übergeben – Bestätigung steht aus',uncertain:'Versand unklar – Status prüfen, nicht erneut senden',remote_error:'Anbieter hat einen Fehler gemeldet',confirmed:'Auf Instagram veröffentlicht',rejected:'Übermittlung abgelehnt'}[bufferDelivery.state] || bufferDelivery.state),
+          `${channel?.platform === 'x' ? 'X' : 'Instagram'} über ${providerName} · ` + ({preparing:'Versand vorbereitet',uploading:'Medien werden übertragen',pending:'Übermittlung läuft/unklar – Status prüfen',queued:'Übergeben – Bestätigung steht aus',uncertain:'Versand unklar – Status prüfen, nicht erneut senden',remote_error:'Anbieter hat einen Fehler gemeldet',confirmed:'Veröffentlicht',rejected:'Übermittlung abgelehnt'}[bufferDelivery.state] || bufferDelivery.state),
           h('div',{class:'row'},
             h('button',{style:{whiteSpace:'nowrap',flex:'0 0 auto'},onClick:guard(async()=>{const r=await api.bufferStatus(post.id);toast.info(r.message);const fresh=await api.post(post.id);close();await onChanged();openPostEditor(fresh,channels,{onChanged})})},'Status prüfen'),
             h('a',{class:'btn',style:{whiteSpace:'nowrap',flex:'0 0 auto'},href:uploadPost?'https://app.upload-post.com/':'https://publish.buffer.com',target:'_blank',rel:'noreferrer'},providerName + ' öffnen')),

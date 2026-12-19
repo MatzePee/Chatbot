@@ -80,6 +80,9 @@ async def collect(db, days, token, now=None):
         if not credrow or not credrow.access_token_enc or (credrow.expires_at and credrow.expires_at <= now):
             errors.append(channel.display_name + ': Anmeldung prüfen')
             continue
+        if (credrow.raw_meta or {}).get("provider") == "upload_post":
+            errors.append(channel.display_name + ": Post-Kennzahlen über Upload-Post noch nicht verfügbar")
+            continue
         try:
             cred = credentials.to_credentials(credrow)
             await db.commit()

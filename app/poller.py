@@ -17,7 +17,7 @@ import time
 from datetime import datetime
 from typing import Any
 
-from . import (db, fanvue, guardrails, memory, namefilter, notify, openrouter,
+from . import (db, fanvue, fanvue_comments, guardrails, memory, namefilter, notify, openrouter,
                ppv_engine, updater)
 
 from dataclasses import dataclass, field
@@ -29,6 +29,7 @@ from .character_tasks import CharacterThread
 class WorkerState:
     thread: threading.Thread | None = None
     watchdog: threading.Thread | None = None
+    comments: threading.Thread | None = None
     stop: threading.Event = field(default_factory=threading.Event)
     lock: Any = field(default_factory=threading.RLock)
 
@@ -476,7 +477,7 @@ def _process_chat(user_uuid: str, handle: str, display_name: str, me_uuid: str) 
         auto_send=1 if auto else 0,
         scheduled_send_at=scheduled,
         guardrail_note=guardrail_note,
-        model=db.get_setting("openrouter_model", ""),
+        model=openrouter.resolve_model("chat")[0],
         inbound_uuid=last_uuid,
         # is_ppv bleibt 0 -> das Bild geht gratis mit raus.
         ppv_media_uuids=json.dumps(tip_media) if tip_media else None,
@@ -564,7 +565,8 @@ def _generate(system_prompt: str, messages_chrono: list, me_uuid: str, fan_notes
     System-Prompts. Was weiter oben in einem langen Persona-Text steht, geht gegen
     eine inhaltlich starke Fan-Nachricht unter - genau das ist am 08.09.2026 mit
     dem Trinkgeld-Dank passiert."""
-    model, api_key = openrouter.resolve_model(task)
+    provider = openrouter.active_provider()
+    model, api_key = openrouter.resolve_model(task, provider=provider)
     retries = int(db.get_setting("generation_retries", 3))
     if retry_delay is None:
         retry_delay = float(db.get_setting("generation_retry_delay", 60))
@@ -588,7 +590,7 @@ def _generate(system_prompt: str, messages_chrono: list, me_uuid: str, fan_notes
     text = openrouter.generate_retry(
         openrouter.build_messages(sys, messages_chrono, me_uuid, fan_notes, fan_memory),
         model=model, api_key=api_key, attempts=retries, delay_seconds=retry_delay,
-        category=task)
+        category=task, provider=provider)
     if text and banned:
         viol = namefilter.violations(text, banned)
         if viol:
@@ -600,7 +602,7 @@ def _generate(system_prompt: str, messages_chrono: list, me_uuid: str, fan_notes
                 openrouter.build_messages(sys2, messages_chrono, me_uuid, fan_notes,
                                           fan_memory),
                 model=model, api_key=api_key, attempts=retries, delay_seconds=retry_delay,
-                category=task)
+                category=task, provider=provider)
             if regen and regen.strip():
                 text = regen
             db.log("info", "generate", "Namens-Filter: Wiederholung vermieden", ", ".join(viol))
@@ -1261,7 +1263,7 @@ def _create_reactivation_draft(chat: Any, me_uuid: str, folder: str,
         edited_text=clean_text, status="pending", auto_send=1 if auto else 0,
         scheduled_send_at=scheduled,
         guardrail_note=(tag + (" | " + note if note else "")),
-        model=db.get_setting("openrouter_model", ""),
+        model=openrouter.resolve_model("chat")[0],
         ppv_media_uuids=json.dumps(media) if media else None,
     )
     db.log("info", "generate",
@@ -1788,6 +1790,10 @@ def is_alive() -> bool:
 def _watchdog_loop() -> None:
     while not _worker_state().stop.is_set():
         try:
+            state = _worker_state()
+            with state.lock:
+                if not state.stop.is_set() and not (state.comments and state.comments.is_alive()):
+                    _start_comments_thread(state)
             if not _worker_state().stop.is_set() and not is_alive():
                 db.log("error", "system",
                        "Worker war gestoppt – wird automatisch neu gestartet",
@@ -1814,16 +1820,23 @@ def _start_thread() -> None:
     state.thread.start()
 
 
+def _start_comments_thread(state: WorkerState) -> None:
+    state.comments = CharacterThread(target=fanvue_comments.run_worker, args=(state.stop,),
+                                     name="fanvue-comments", daemon=True)
+    state.comments.start()
+
+
 def start() -> None:
     state = _worker_state()
     with state.lock:
         if is_alive():
             return
-        if any(t and t.is_alive() for t in (state.thread, state.watchdog)):
+        if any(t and t.is_alive() for t in (state.thread, state.watchdog, state.comments)):
             raise RuntimeError('Previous character worker has not stopped yet')
         state.stop.clear()
         memory.reset_stale_backfills()
         _start_thread()
+        _start_comments_thread(state)
         state.watchdog = CharacterThread(target=_watchdog_loop, name="fanvue-watchdog",
                                          daemon=True)
         state.watchdog.start()
@@ -1834,7 +1847,7 @@ def stop() -> None:
     state = _worker_state()
     with state.lock:
         state.stop.set()
-    for worker in (state.thread, state.watchdog):
+    for worker in (state.thread, state.watchdog, state.comments):
         if worker and worker is not threading.current_thread():
             worker.join(timeout=5)
     db.log("info", "system", "Worker gestoppt")

@@ -112,7 +112,7 @@ export async function connectionCard(channels) {
       btn,
     ))
     container.appendChild(h('div', { class: 'hint', style: { fontSize: '11px', marginTop: '4px' } },
-      channel.platform === 'instagram' ? (channel.instagram_provider === 'upload_post' ? 'Instagram über Upload-Post · Direktupload' : 'Instagram über Buffer · FTPS-Webspace') : channel.platform === 'telegram' ? 'Eigener Telegram-Publikationsbot' : channel.platform === 'fanvue' ? 'Verbindung dieses Charakters · AutoChat' : channel.uses_own_app
+      channel.x_provider === 'upload_post' ? 'X über Upload-Post · Direktupload' : channel.platform === 'instagram' ? (channel.instagram_provider === 'upload_post' ? 'Instagram über Upload-Post · Direktupload' : 'Instagram über Buffer · FTPS-Webspace') : channel.platform === 'telegram' ? 'Eigener Telegram-Publikationsbot' : channel.platform === 'fanvue' ? 'Verbindung dieses Charakters · AutoChat' : channel.uses_own_app
         ? 'eigene App' + (channel.oauth_app_name ? ` „${channel.oauth_app_name}"` : '')
         : 'globale App',
       channel.oauth_client_id ? ` · ${channel.oauth_client_id.slice(0, 14)}…` : '',
