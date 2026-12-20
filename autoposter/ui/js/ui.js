@@ -288,7 +288,7 @@ export function channelChips(asset, channels, max = 4) {
 }
 
 export async function openMediaEditor(asset, options = {}) {
-  const module = await import('./image-editor.js?v=grain-preview-1')
+  const module = await import('./image-editor.js?v=platform-crop-20261220-1')
   return module.openImageEditor(asset, options)
 }
 

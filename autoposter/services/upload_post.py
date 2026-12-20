@@ -138,7 +138,7 @@ async def prepare(db, post, channel, cred, assets):
             if asset.mime not in adapter.limits().mime_whitelist:
                 raise AdapterError("Upload-Post: Medienformat nicht unterstützt.")
             data = await asyncio.to_thread(watermark.apply_bytes, data, channel, mime=asset.mime)
-            data = await asyncio.to_thread(jpeg, data)
+            data = await asyncio.to_thread(jpeg, data, platform=platform)
             if platform == "x" and len(data) > adapter.limits().max_image_bytes:
                 raise AdapterError("X: Bild größer als 5 MiB.")
         total += len(data)

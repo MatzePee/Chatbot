@@ -117,3 +117,25 @@ async def test_x_upload_post_create_and_enable_use_same_setup_as_instagram(db):
     assert row.access_token_enc and row.access_token_enc != "synthetic-key"
     assert saved.x_provider == "upload_post" and not saved.is_connected
     assert (await upload_post.settings(db, existing))["profile"] == "creator"
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [(600, 900), (1000, 400), (1800, 2700)])
+async def test_x_image_preparation_keeps_non_instagram_aspect_ratio(monkeypatch, size):
+    import io
+    from PIL import Image
+    from autoposter.services import media, watermark
+    from autoposter.services import upload_post as delivery
+
+    original = io.BytesIO()
+    Image.new("RGB", size, "blue").save(original, "PNG")
+    monkeypatch.setattr(media, "read_bytes", lambda asset, *, platform: original.getvalue())
+    monkeypatch.setattr(watermark, "apply_bytes", lambda data, channel, *, mime: data)
+    asset = SimpleNamespace(id="asset", mime="image/png", width=size[0], height=size[1])
+    post = SimpleNamespace(media_asset_ids=["asset"])
+    cred = Credentials("key")
+    refs = await delivery.prepare(None, post, SimpleNamespace(platform="x"), cred, [asset])
+    with Image.open(io.BytesIO(refs[0].data)) as image:
+        assert image.format == "JPEG"
+        assert image.width / image.height == pytest.approx(size[0] / size[1], abs=.002)
+    with pytest.raises(AdapterError, match="Instagram: Bildformat"):
+        await delivery.prepare(None, post, SimpleNamespace(platform="instagram"), cred, [asset])

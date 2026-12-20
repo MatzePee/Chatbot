@@ -150,25 +150,26 @@ async def verify_public(cred, path, data):
     return url
 
 
-def jpeg(data):
+def jpeg(data, *, platform="instagram"):
     with Image.open(io.BytesIO(data)) as source:
         image = ImageOps.exif_transpose(source).convert("RGBA")
         image.thumbnail((1440, 1440), Image.Resampling.LANCZOS)
         width, height = image.size
-        from autoposter.services.image_edits import instagram_ok
-        if not instagram_ok(width, height):
-            raise AdapterError("Instagram: Bildformat passt nicht. Bitte das Bild im Bildeditor zuschneiden.")
-        # At most a rounding pixel near a ratio boundary; no added borders.
-        if width / height < .75:
-            image = image.crop((0, 0, width, int(width / .75)))
-        elif width / height > 1.91:
-            image = image.crop((0, 0, int(height * 1.91), height))
+        if platform == "instagram":
+            from autoposter.services.image_edits import instagram_ok
+            if not instagram_ok(width, height):
+                raise AdapterError("Instagram: Bildformat passt nicht. Bitte das Bild im Bildeditor zuschneiden.")
+            # At most a rounding pixel near a ratio boundary; no added borders.
+            if width / height < .75:
+                image = image.crop((0, 0, width, int(width / .75)))
+            elif width / height > 1.91:
+                image = image.crop((0, 0, int(height * 1.91), height))
         canvas = Image.new("RGB", image.size, "white")
         canvas.paste(image, (0, 0), image)
         output = io.BytesIO()
         canvas.save(output, "JPEG", quality=92, optimize=True)
         result = output.getvalue()
-        if len(result) > 8_000_000:
+        if platform == "instagram" and len(result) > 8_000_000:
             raise AdapterError("Instagram-Bildkopie ist größer als 8 MB.")
         return result
 

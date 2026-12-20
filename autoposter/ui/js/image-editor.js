@@ -117,7 +117,9 @@ export async function openImageEditor(assetOrId, { platform = null, onSaved = ()
     for(let n=1;n<3;n++){context.beginPath();context.moveTo(rect.x+rect.w*n/3,rect.y);context.lineTo(rect.x+rect.w*n/3,rect.y+rect.h);context.moveTo(rect.x,rect.y+rect.h*n/3);context.lineTo(rect.x+rect.w,rect.y+rect.h*n/3);context.stroke()}
     context.fillStyle='#0071e3';for(const [x,y]of[[rect.x,rect.y],[rect.x+rect.w,rect.y],[rect.x,rect.y+rect.h],[rect.x+rect.w,rect.y+rect.h]])context.fillRect(x-6*unit,y-6*unit,12*unit,12*unit)
     const aspect=rect.w/rect.h,valid=aspect>=.75-0.001&&aspect<=1.911
-    status.style.color=valid?'#17683c':'#80520b';status.textContent=`Ausschnitt ${aspect.toFixed(2)}:1 · ${valid?'Instagram-Format passt':'⚠ Für Instagram zwischen 3:4 und 1,91:1 zuschneiden'}`
+    const showInstagram = platform==='instagram' || scope.value==='instagram'
+    status.style.color=showInstagram ? (valid?'#17683c':'#80520b') : '#475569'
+    status.textContent=`Ausschnitt ${aspect.toFixed(2)}:1` + (showInstagram ? ` · ${valid?'Instagram-Format passt':'⚠ Für Instagram zwischen 3:4 und 1,91:1 zuschneiden'}` : '')
     save.disabled=busy||(scope.value==='instagram'&&!valid)
     for(const button of format.children){const active=button.dataset.preset===preset;button.setAttribute('aria-pressed',String(active));button.style.borderColor=active?'#0071e3':'';button.style.background=active?'#eaf3ff':'';button.style.color=active?'#075ba6':''}
   }
