@@ -17,7 +17,7 @@ import time
 from datetime import datetime
 from typing import Any
 
-from . import (db, fanvue, fanvue_comments, guardrails, memory, namefilter, notify, openrouter,
+from . import (db, diagnostic_log, fanvue, fanvue_comments, guardrails, memory, namefilter, notify, openrouter,
                ppv_engine, updater)
 
 from dataclasses import dataclass, field
@@ -80,6 +80,40 @@ def _me_uuid() -> str:
 
 
 _UNSET = object()
+
+
+def _record_chat_history(user_uuid: str, me_uuid: str, messages: list,
+                         source: str, **details: Any) -> None:
+    """Record message metadata and the roles AutoChat actually assigns."""
+    entries = []
+    for msg in messages:
+        sender = msg.get("sender") or {}
+        sender_uuid = sender.get("uuid", "")
+        message_type = msg.get("type")
+        try:
+            sent_at = memory._msg_epoch(msg)
+        except (ValueError, TypeError, OverflowError, OSError):
+            sent_at = None
+        entries.append({
+            "message_uuid": msg.get("uuid"),
+            "sender_uuid": sender_uuid,
+            "sender_is_fan": bool(sender_uuid and sender_uuid == user_uuid),
+            "sender_is_creator": bool(sender_uuid and sender_uuid == me_uuid),
+            "assigned_role": "assistant" if sender_uuid == me_uuid else "user",
+            "type": message_type if isinstance(message_type, str)
+            and re.fullmatch(r"[A-Za-z0-9_-]{1,60}", message_type) else None,
+            "sent_at": sent_at,
+            "sender_fields": sorted(sender),
+            "message_fields": sorted(msg),
+            "has_text": bool((msg.get("text") or "").strip()),
+            "has_media": bool(msg.get("hasMedia")),
+            "automation_flags": {key: value for key, value in msg.items()
+                                 if isinstance(value, bool) and any(
+                                     part in key.lower() for part in
+                                     ("automat", "welcome", "mass", "broadcast", "system", "creator"))},
+        })
+    diagnostic_log.record("autochat.history", source=source, user_uuid=user_uuid,
+                          account_uuid=me_uuid or None, messages=entries, **details)
 
 
 # ------------------------------------------------------------------ Kernlogik
@@ -181,6 +215,7 @@ def _process_chat(user_uuid: str, handle: str, display_name: str, me_uuid: str) 
     msg_result = fanvue.list_messages(user_uuid, size=max(history_n, 5), mark_as_read=False)
     messages = msg_result.get("data", [])
     if not messages:
+        _record_chat_history(user_uuid, me_uuid, [], "poll", decision="empty_history")
         return
 
     # API liefert neueste zuerst -> chronologisch drehen
@@ -194,14 +229,19 @@ def _process_chat(user_uuid: str, handle: str, display_name: str, me_uuid: str) 
 
     # Nur antworten, wenn die letzte Nachricht vom Fan kam
     if last_sender == me_uuid:
+        _record_chat_history(user_uuid, me_uuid, messages_chrono, "poll", decision="own_message")
         return
     last_uuid = last_msg.get("uuid")
     # Stichwort-Alarm VOR dem Verarbeitet-Abbruch: die Meldung soll auch dann
     # rausgehen, wenn zu dieser Nachricht schon geantwortet wurde.
     _check_alert_keywords(user_uuid, handle, display_name, last_msg, chat)
     if chat and chat["last_inbound_uuid"] == last_uuid:
+        _record_chat_history(user_uuid, me_uuid, messages_chrono, "poll", decision="already_processed")
         return  # schon verarbeitet
 
+    _record_chat_history(user_uuid, me_uuid, messages_chrono, "poll", decision="new_inbound",
+                         previous_inbound_uuid=chat["last_inbound_uuid"] if chat else None,
+                         pending_reactivation_id=reactivation_to_cancel["id"] if reactivation_to_cancel else None)
     # Ab hier steht fest: eine noch nicht verarbeitete Fan-Nachricht liegt vor.
     # Genau das ist der Zaehler, an dem die Verdichtung faellig wird.
     memory.mark_dirty(user_uuid)
@@ -220,6 +260,9 @@ def _process_chat(user_uuid: str, handle: str, display_name: str, me_uuid: str) 
     if reactivation_to_cancel is not None:
         db.update_draft(reactivation_to_cancel["id"], status="rejected",
                         error="Fan hat zwischenzeitlich geantwortet")
+        diagnostic_log.record("autochat.reactivation.cancelled", user_uuid=user_uuid,
+                              draft_id=reactivation_to_cancel["id"], inbound_uuid=last_uuid,
+                              source="poll")
         db.log("info", "generate",
                f"Reaktivierung verworfen (Fan wieder aktiv) für {handle or user_uuid}", "")
 
@@ -483,6 +526,9 @@ def _process_chat(user_uuid: str, handle: str, display_name: str, me_uuid: str) 
         ppv_media_uuids=json.dumps(tip_media) if tip_media else None,
     )
     db.update_chat(user_uuid, last_inbound_uuid=last_uuid)
+    diagnostic_log.record("autochat.draft.created", draft_id=draft_id, user_uuid=user_uuid,
+                          source="tip" if is_tip else "reply", inbound_uuid=last_uuid,
+                          auto_send=auto, scheduled_send_at=scheduled)
     db.log("info", "generate",
            f"Draft #{draft_id} fuer {handle or user_uuid} erstellt "
            f"({'auto' if auto else 'freigabe'})",
@@ -587,8 +633,13 @@ def _generate(system_prompt: str, messages_chrono: list, me_uuid: str, fan_notes
     if final_note:
         sys = sys + "\n\n" + final_note
     # Bis zu `retries` Versuche gegen leere Antworten (Reasoning-Modelle), mit Pause.
+    prompt_messages = openrouter.build_messages(sys, messages_chrono, me_uuid, fan_notes, fan_memory)
+    diagnostic_log.record("autochat.generation.request", provider=provider, model=model, task=task,
+                          history_last_uuid=messages_chrono[-1].get("uuid") if messages_chrono else None,
+                          roles=[msg["role"] for msg in prompt_messages], language=lang,
+                          has_memory=bool(fan_memory), has_notes=bool(fan_notes))
     text = openrouter.generate_retry(
-        openrouter.build_messages(sys, messages_chrono, me_uuid, fan_notes, fan_memory),
+        prompt_messages,
         model=model, api_key=api_key, attempts=retries, delay_seconds=retry_delay,
         category=task, provider=provider)
     if text and banned:
@@ -666,6 +717,9 @@ def _create_ppv_draft(user_uuid: str, handle: str, display_name: str, incoming_t
         ppv_price_cents=payload["price_cents"], ppv_preview_uuid=payload["preview_uuid"],
         inbound_uuid=(messages_chrono[-1].get("uuid") if messages_chrono else None),
     )
+    diagnostic_log.record("autochat.draft.created", draft_id=draft_id, user_uuid=user_uuid,
+                          source="ppv", inbound_uuid=messages_chrono[-1].get("uuid") if messages_chrono else None,
+                          auto_send=auto, scheduled_send_at=scheduled)
     db.log("info", "generate",
            f"PPV-Draft #{draft_id} fuer {handle or user_uuid} ({'auto' if auto else 'freigabe'})",
            decision.get("reason", ""))
@@ -715,6 +769,7 @@ def send_due_cycle() -> None:
     for draft in db.due_auto_drafts(time.time()):
         if not db.claim_due_auto_draft(draft["id"], time.time()):
             continue  # paused, edited or claimed since the list was read
+        diagnostic_log.record("autochat.send.claimed", draft_id=draft["id"], source="auto")
         try:
             _send_draft(draft["id"])
         finally:
@@ -741,7 +796,11 @@ def _check_stale_before_send(draft: Any) -> str | None:
         messages_chrono = _fetch_history(draft["user_uuid"])
     except Exception:  # noqa: BLE001
         return draft["stale_note"]  # Eine bekannte veraltete Antwort bleibt gesperrt.
-    newer = _newer_fan_messages(draft, messages_chrono, _me_uuid())
+    me_uuid = _me_uuid()
+    newer = _newer_fan_messages(draft, messages_chrono, me_uuid)
+    _record_chat_history(draft["user_uuid"], me_uuid, messages_chrono, "before_send",
+                         draft_id=draft_id, inbound_uuid=draft["inbound_uuid"],
+                         newer_message_uuids=[msg.get("uuid") for msg in newer])
     if not newer:
         db.update_draft(draft_id, last_check_at=time.time(), stale_note=None)
         return None
@@ -781,6 +840,8 @@ def _send_draft(draft_id: int) -> bool:
         if li and draft["created_at"] and li > draft["created_at"]:
             db.update_draft(draft_id, status="rejected",
                             error="Fan hat zwischenzeitlich geantwortet")
+            diagnostic_log.record("autochat.reactivation.cancelled", user_uuid=draft["user_uuid"],
+                                  draft_id=draft_id, source="before_send", last_inbound_at=li)
             db.log("info", "send",
                    f"Reaktivierung verworfen (Fan wieder aktiv) {draft['handle'] or draft['user_uuid']}", "")
             return False
@@ -814,6 +875,11 @@ def _send_draft(draft_id: int) -> bool:
         return False
     user_uuid = draft["user_uuid"]
     is_ppv = bool(draft["is_ppv"])
+    diagnostic_log.record("autochat.send.attempt", draft_id=draft_id, user_uuid=user_uuid,
+                          source="reactivation" if _is_reactivation(draft) else "ppv" if is_ppv else "reply",
+                          inbound_uuid=draft["inbound_uuid"], auto_send=draft["auto_send"],
+                          regen_count=draft["regen_count"], model=draft["model"],
+                          user_edited=_draft_is_edited(draft))
     try:
         # Medien anhaengen, sobald welche hinterlegt sind (PPV = bezahlt, sonst gratis)
         media = json.loads(draft["ppv_media_uuids"]) if draft["ppv_media_uuids"] else []
@@ -830,6 +896,8 @@ def _send_draft(draft_id: int) -> bool:
             sent_message_uuid=resp.get("messageUuid", ""),
             error=None,
         )
+        diagnostic_log.record("autochat.send.confirmed", draft_id=draft_id, user_uuid=user_uuid,
+                              sent_message_uuid=resp.get("messageUuid"))
         # PPV-State pflegen
         if is_ppv:
             state = db.get_ppv_state(user_uuid)
@@ -863,12 +931,16 @@ def _send_draft(draft_id: int) -> bool:
             db.log("info", "send", f"Gesendet an {draft['handle'] or user_uuid}", text[:200])
         return True
     except ExternalActionBlocked as exc:
+        diagnostic_log.record("autochat.send.failed", draft_id=draft_id, user_uuid=user_uuid,
+                              exception=type(exc).__name__)
         # Definitely not transmitted. Keep the draft reviewable, never sent or
         # provider-failed, and do not automatically resume after a master stop.
         db.update_draft(draft_id, status="pending", auto_send=0,
                         scheduled_send_at=None, error=str(exc))
         return False
     except fanvue.FanvueError as exc:
+        diagnostic_log.record("autochat.send.failed", draft_id=draft_id, user_uuid=user_uuid,
+                              exception=type(exc).__name__)
         db.update_draft(draft_id, status="failed", error=str(exc))
         db.log("error", "send", f"Senden fehlgeschlagen (Draft #{draft_id})", str(exc))
         # "Invalid user UUID" heisst: diesen Fan gibt es bei Fanvue nicht mehr
@@ -887,6 +959,7 @@ def send_draft_now(draft_id: int, edited_text: str = "", expected_inbound: str =
     """From the GUI: atomically claim the edit and send only once."""
     if not db.claim_manual_draft(draft_id, edited_text, expected_inbound):
         return False
+    diagnostic_log.record("autochat.send.claimed", draft_id=draft_id, source="manual")
     try:
         return _send_draft(draft_id)
     finally:
@@ -1102,6 +1175,12 @@ def reactivation_cycle() -> None:
         uuid = chat["user_uuid"]
         if db.has_open_draft(uuid):
             continue
+        diagnostic_log.record("autochat.reactivation.selected", user_uuid=uuid,
+                              last_inbound_at=chat["last_inbound_at"],
+                              last_inbound_uuid=chat["last_inbound_uuid"],
+                              last_reactivation_at=chat["last_reactivation_at"],
+                              streak=chat["reactivation_streak"], inactive_seconds=inactive_s,
+                              cooldown_seconds=cooldown_s)
         try:
             _create_reactivation_draft(chat, me_uuid, folder)
         except Exception as exc:  # noqa: BLE001
@@ -1205,6 +1284,9 @@ def _create_reactivation_draft(chat: Any, me_uuid: str, folder: str,
         messages_chrono = list(reversed(result.get("data", [])))
     except fanvue.FanvueError:
         messages_chrono = []
+        diagnostic_log.record("autochat.reactivation.history_failed", user_uuid=uuid)
+    _record_chat_history(uuid, me_uuid, messages_chrono, "reactivation", manual=manual,
+                         last_inbound_uuid=chat["last_inbound_uuid"], last_inbound_at=chat["last_inbound_at"])
     lang = _fan_language(messages_chrono, me_uuid)
     examples = _reactivation_examples(greet_name, lang)
     # Struktur fest vorgeben: erst begruessen/Opener MIT ANREDE, dann Bezug aufs letzte Thema.
@@ -1266,6 +1348,9 @@ def _create_reactivation_draft(chat: Any, me_uuid: str, folder: str,
         model=openrouter.resolve_model("chat")[0],
         ppv_media_uuids=json.dumps(media) if media else None,
     )
+    diagnostic_log.record("autochat.draft.created", draft_id=draft_id, user_uuid=uuid,
+                          source="reactivation", manual=manual, auto_send=auto,
+                          scheduled_send_at=scheduled)
     db.log("info", "generate",
            f"Reaktivierungs-Draft #{draft_id} fuer {handle or uuid} "
            f"({'manuell/freigabe' if manual else ('auto' if auto else 'freigabe')}"
@@ -1473,6 +1558,9 @@ def _regenerate_from_history(draft, messages_chrono, reason, interactive=False):
     handle = draft["handle"] or user_uuid
     me_uuid = _me_uuid()
     now = time.time()
+    _record_chat_history(user_uuid, me_uuid, messages_chrono, "regeneration", draft_id=draft_id,
+                         inbound_uuid=draft["inbound_uuid"], was_reactivation=_is_reactivation(draft),
+                         interactive=interactive)
     if not messages_chrono:
         db.update_draft(draft_id, last_check_at=now)
         return False
@@ -1586,6 +1674,12 @@ def _regenerate_from_history(draft, messages_chrono, reason, interactive=False):
 
     if not db.save_regeneration(draft, fields):
         return False
+    diagnostic_log.record("autochat.draft.regenerated", draft_id=draft_id, user_uuid=user_uuid,
+                          was_reactivation=_is_reactivation(draft),
+                          is_reactivation=fields.get("incoming_text", draft["incoming_text"]) == _REACTIVATION_MARK,
+                          inbound_uuid=fields["inbound_uuid"], regen_count=count,
+                          auto_send=fields["auto_send"], scheduled_send_at=fields["scheduled_send_at"],
+                          usable=ok)
     db.log("info" if ok else "warn", "generate",
            f"Draft #{draft_id} neu generiert (Versuch {count}) für {handle}"
            + ("" if ok else f" – weiterhin blockiert: {note}"),
@@ -1623,6 +1717,10 @@ def recheck_pending_cycle() -> None:
 
         newer = _newer_fan_messages(draft, messages_chrono, me_uuid)
         broken = _is_broken(draft)
+        _record_chat_history(draft["user_uuid"], me_uuid, messages_chrono, "recheck",
+                             draft_id=draft_id, inbound_uuid=draft["inbound_uuid"],
+                             is_reactivation=_is_reactivation(draft), broken=broken,
+                             newer_message_uuids=[msg.get("uuid") for msg in newer])
 
         # --- Fall 1: veraltet (Fan hat weitergeschrieben) ---
         if newer:
