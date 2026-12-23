@@ -188,7 +188,7 @@ _TIMEOUT = httpx.Timeout(connect=10.0, read=45.0, write=30.0, pool=10.0)
 def _request(method: str, path: str, *, params: dict | None = None,
              json_body: dict | None = None, _retry: bool = True,
              _attempts: int = 3) -> httpx.Response:
-    from . import preview
+    from . import diagnostic_log, preview
     if preview.enabled() and method.upper() not in ('GET', 'HEAD'):
         raise preview.PreviewNetworkBlocked(preview.MESSAGE)
     url = f"{API_BASE}{path}"
@@ -206,9 +206,13 @@ def _request(method: str, path: str, *, params: dict | None = None,
         if mutates:
             assert_autochat_action_allowed()
         try:
+            started = time.monotonic()
             resp = httpx.request(method, url, headers=headers, params=params,
                                  json=json_body, timeout=_TIMEOUT)
         except (httpx.TimeoutException, httpx.TransportError) as exc:
+            diagnostic_log.record('provider.request.failed', provider='fanvue', method=method,
+                                  exception=type(exc).__name__, attempt=attempt + 1,
+                                  duration_ms=round((time.monotonic() - started) * 1000))
             # Netzwerk-/Timeout-Problem -> mit Backoff erneut versuchen
             last_err = str(exc) or exc.__class__.__name__
             if attempt < _attempts - 1:
@@ -217,6 +221,9 @@ def _request(method: str, path: str, *, params: dict | None = None,
             raise FanvueError(504, "Fanvue-API nicht erreichbar (Timeout/Netzwerk) – "
                               "bitte in ein paar Minuten erneut versuchen") from exc
 
+        diagnostic_log.record('provider.response', provider='fanvue', method=method,
+                              http_status=resp.status_code, attempt=attempt + 1,
+                              duration_ms=round((time.monotonic() - started) * 1000))
         if resp.status_code == 401 and _retry:
             # Token evtl. abgelaufen -> einmal erneuern und wiederholen
             _refresh_token()

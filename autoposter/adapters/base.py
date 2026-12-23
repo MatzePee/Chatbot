@@ -240,9 +240,15 @@ async def guard_external_request(request: httpx.Request) -> None:
     await assert_external_write_allowed()
 
 
+async def record_external_response(response: httpx.Response) -> None:
+    from app import diagnostic_log
+    diagnostic_log.record('provider.response', host=response.request.url.host,
+                          method=response.request.method, http_status=response.status_code)
+
+
 def http_client(timeout: float = 60.0) -> httpx.AsyncClient:
     return httpx.AsyncClient(
-        event_hooks={'request': [guard_external_request]},
+        event_hooks={'request': [guard_external_request], 'response': [record_external_response]},
         timeout=httpx.Timeout(timeout, connect=15.0),
         follow_redirects=False,
         headers={"User-Agent": "MP-CreatorStudio-AutoPost/1.0"},

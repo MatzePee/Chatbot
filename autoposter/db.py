@@ -63,12 +63,15 @@ def SessionLocal(**kwargs):
 
 async def get_db() -> AsyncIterator[AsyncSession]:
     """FastAPI-Dependency."""
+    from app import diagnostic_log
     async with SessionLocal() as session:
         try:
             yield session
             await session.commit()
-        except Exception:
+            diagnostic_log.record('database.request.committed')
+        except Exception as exc:
             await session.rollback()
+            diagnostic_log.record('database.request.rolled_back', exception=type(exc).__name__)
             raise
 
 

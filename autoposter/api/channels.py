@@ -16,6 +16,7 @@ from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from slugify import slugify
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from app import diagnostic_log
 
 from autoposter.adapters import AdapterError, get_adapter
 from autoposter.adapters.base import OAuthApp
@@ -426,6 +427,24 @@ async def update_channel(
         raise HTTPException(404, "Kanal nicht gefunden")
 
     data = payload.model_dump(exclude_unset=True)
+    # Capture schedule changes using typed, non-secret fields only. Other
+    # settings are represented by their field names, never their values.
+    schedule_fields = ('telegram_interval_days', 'telegram_start_date', 'telegram_content',
+                       'is_active', 'auto_plan_enabled', 'platform_side_scheduling')
+    policy_fields = ('posts_per_day', 'min_gap_minutes', 'jitter_minutes', 'stagger_minutes',
+                     'max_images_per_post', 'text_only_ratio', 'free_post_ratio',
+                     'daily_api_quota', 'reuse_cooldown_days', 'phash_min_distance',
+                     'phash_lookback_posts', 'auto_approve', 'auto_retry_on_fail', 'allow_recycling')
+    before = {key: getattr(channel, key) for key in schedule_fields if key in data}
+    if data.get('policy'):
+        before.update({key: getattr(channel.policy, key, None) for key in policy_fields if key in data['policy']})
+    changed_fields = sorted(data)
+    changed_policy_fields = sorted(data.get('policy') or {})
+    requested = {key: data[key] for key in schedule_fields if key in data}
+    requested.update({key: data['policy'][key] for key in policy_fields if key in (data.get('policy') or {})})
+    diagnostic_log.record('channel.settings.requested', channel_id=channel.id, channel_name=channel.display_name,
+                          platform=channel.platform, fields=changed_fields, policy_fields=changed_policy_fields,
+                          previous=before, requested=requested)
     uses_delivery = await upload_post.uses_delivery(db, channel)
     if uses_delivery:
         from autoposter.services import buffer_channels
@@ -502,6 +521,12 @@ async def update_channel(
         # Upload-Cache verwerfen; veröffentlichte Posts und Originale bleiben erhalten.
         await db.execute(delete(ExternalMediaRef).where(ExternalMediaRef.channel_id == channel.id))
     await db.refresh(channel)
+    after = {key: getattr(channel, key) for key in schedule_fields if key in before}
+    after.update({key: getattr(channel.policy, key, None) for key in policy_fields if key in before})
+    diagnostic_log.record('channel.settings.flushed', channel_id=channel.id, channel_name=channel.display_name, platform=channel.platform,
+                          fields=changed_fields, policy_fields=changed_policy_fields,
+                          changes={key: {'before': value, 'after': after[key]} for key, value in before.items()
+                                   if value != after[key]}, schedule=after)
     return await _to_out(db, channel)
 
 

@@ -188,6 +188,25 @@
 </section>
 <script src="/static/video-tools.js" defer></script>
 <div class="card"><h2>Diagnose</h2><p>Systemzustand, Ressourcen und Protokolle prüfen.</p><a class="btn" href="/system">Systemübersicht öffnen</a></div>
+<section class="card" id="debug-log">
+  <h2>Debug-Log</h2>
+  <p class="muted">Zeichnet technische Ereignisse von AutoChat und AutoPost für alle Charaktere auf. Erfasst Einstellungen, Planungsentscheidungen, Hintergrundjobs und Versandstatus. Die Aufzeichnung endet automatisch nach der gewählten Dauer.</p>
+  {% if debug_log %}
+  <p role="status">{% if debug_log.enabled %}<strong>Aktiv</strong> bis {{ debug_log.until | message_time }}{% elif debug_log.until %}<strong>Abgelaufen</strong> am {{ debug_log.until | message_time }}{% else %}<strong>Ausgeschaltet</strong>{% endif %} · {{ debug_log.entries }} Einträge</p>
+  {% if debug_log.storage_error %}<p class="warn">Beim Schreiben trat ein Speicherfehler auf. Einzelne Einträge können fehlen.</p>{% endif %}
+  <form method="post" action="/settings/shared/debug-log?character_id={{ request.query_params.get('character_id','') | urlencode }}">
+    <div class="row">
+      <label class="chk"><input type="checkbox" name="enabled" {% if debug_log.enabled %}checked{% endif %}> Debug-Log aktivieren</label>
+      <label>Aufzeichnungsdauer (Tage)<input type="number" name="days" min="1" max="365" required value="{{ debug_log.days }}"></label>
+    </div>
+    <div class="draft-actions">
+      <button class="btn-primary">Debug-Log speichern</button>
+      {% if debug_log.entries %}<a class="btn" href="/settings/shared/debug-log/download?character_id={{ request.query_params.get('character_id','') | urlencode }}" download>Debug-Log herunterladen (.jsonl)</a>{% endif %}
+    </div>
+  </form>
+  <p class="muted small">Beim Speichern einer aktivierten Aufzeichnung beginnt die eingestellte Dauer erneut. Vorhandene Einträge bleiben nach dem Ausschalten oder Ablauf verfügbar. Zeitstempel im Download stehen in UTC.</p>
+  {% else %}<p class="warn">Das Debug-Log ist derzeit nicht lesbar.</p>{% endif %}
+</section>
 <div class="card" id="service-controls">
   <h2>Dienststeuerung</h2>
   <p class="muted">Startet MP CreatorStudio neu, damit Änderungen am Programmcode aktiv werden. Die Oberfläche ist dabei kurz nicht erreichbar.</p>

@@ -311,25 +311,42 @@ def looks_like_reasoning(text: str) -> Optional[str]:
 #   1. Steuertokens der Chat-Vorlage. DeepSeek schreibt sie mit FULLWIDTH-Strich
 #      (U+FF5C) und U+2581 statt Leerzeichen - eine reine ASCII-Suche greift
 #      daneben, deshalb sind beide Varianten drin.
-#   2. HTML/Markup. Bewusst eine feste Liste von Tag-Namen statt "<irgendwas>":
-#      "<3" ist im Flirtchat ein Herz und darf nicht blockieren.
+#   2. HTML/XML, Code und interne Notizen. Ein Tag muss mit einem Buchstaben
+#      oder Unterstrich beginnen: "<3" ist ein Herz und darf passieren.
 _RE_MODEL_TOKEN = re.compile(r"<\s*[|｜][^<>\n]{0,80}?[|｜]\s*>")
 _RE_MARKUP = re.compile(
-    r"</?\s*(?:html|head|body|div|span|table|tr|td|th|ul|ol|li|script|style|"
-    r"iframe|section|article|header|footer|form|input|button|img|br|hr|h[1-6]|p|a)"
-    r"\b[^>]*>"
-    r"|<!\s*doctype\b[^>]*>"
+    r"</?\s*[a-z_][\w:.-]*(?:\s+[^<>]*)?\s*/?>"
+    r"|</?\s*[|｜]DSML[|｜][^<>\n]*>"
+    r"|<!\s*doctype\b[^>]*>|<!--|<\?xml\b"
     r"|\bclass\s*=\s*[\"'][^\"']*[\"']",
     re.I)
+_RE_CODE = re.compile(
+    r"```|(?m:^[ \t]*~{3,})"
+    r"|(?m:^[ \t]*(?:import\s+.+\s+from\s+['\"]|from\s+[\w.]+\s+import\s+\w+"
+    r"|export\s+(?:default\s+|(?:const|function|class)\s+)"
+    r"|(?:const|let|var)\s+\w+\s*=|(?:async\s+)?(?:function|def)\s+\w+\s*\("
+    r"|/\*|\w+[.](?:tsx|jsx|js|ts|py)\s*\**\s*:))"
+    r"|(?m:^[ \t]*\{\s*\"[^\"\n]+\"\s*:)"
+)
+_RE_INTERNAL_NOTES = re.compile(
+    r"^[ \t]*#{1,6}[ \t]+\S+"
+    r"|^[ \t]*(?:[-*][ \t]+)?(?:\*{1,2})?"
+    r"(?:journal|core facts|system prompt|fan notes|fan memory|persona facts|"
+    r"gespr[aä]chsged[aä]chtnis|fan.ged[aä]chtnis|interne notizen|aktueller kontext|"
+    r"was du ueber diesen fan weisst|offen - darauf kannst du zurueckkommen|"
+    r"zuletzt besprochen|wichtige fakten ueber diesen fan(?: \(beachten\))?|"
+    r"letzter fan-kontakt|last fan contact)"
+    r"(?:\*{1,2})?[ \t]*(?::|[—–]|$)",
+    re.I | re.M)
 
 
 def finds_model_artifacts(text: str) -> Optional[str]:
-    """Steuertoken oder HTML-Markup im Text? Rueckgabe: die Fundstelle.
+    """Steuertoken, Markup, Code oder interne Notizen im Text? Die Fundstelle.
 
     Nicht reparierend raten: was hier auftaucht, ist kaputte Modellausgabe und
     keine Nachricht, aus der sich noch etwas retten liesse.
     """
-    for rx in (_RE_MODEL_TOKEN, _RE_MARKUP):
+    for rx in (_RE_MODEL_TOKEN, _RE_MARKUP, _RE_CODE, _RE_INTERNAL_NOTES):
         m = rx.search(text or "")
         if m:
             return m.group(0).strip()[:80]
@@ -442,18 +459,20 @@ def check_outgoing(text: str, has_media: bool = False) -> tuple[str, str | None]
     has_media: haengt der Nachricht tatsaechlich Content an? Ohne Anhang ist
     eine Ankuendigung wie "soll ich es dir schicken?" eine leere Zusage.
     """
-    # Denk-Bloecke zuerst weg - danach bleibt oft eine brauchbare Antwort uebrig
-    text = strip_artifacts(strip_think_blocks((text or "").strip()))
-    if not text:
-        return text, "Leere Antwort vom Modell"
-
-    # Rohausgabe des Modells (HTML, Markup, Reste der Chat-Vorlage): ganz vorne
-    # geprueft, weil es der eindeutigste Totalausfall ist. Nicht heilbar, aber
-    # durch eine Neugenerierung meist beim naechsten Versuch weg.
+    # Vor der Bereinigung pruefen: Sie kann etwa fett formatierte interne
+    # Ueberschriften entfernen und dabei den Rest der Notizen stehen lassen.
+    # Denk-Bloecke und bekannte Steuertoken duerfen weiterhin entfernt werden.
+    text = _RE_MODEL_TOKEN.sub("", strip_think_blocks((text or "").strip()))
     roh = finds_model_artifacts(text)
+    if not roh:
+        text = strip_artifacts(text)
+        roh = finds_model_artifacts(text)
     if roh:
         return text, (f"Rohausgabe des Modells erkannt („{roh}“) – "
                       f"bitte prüfen (kein Auto-Send)")
+
+    if not text:
+        return text, "Leere Antwort vom Modell"
 
     # Ausgeplauderter Denkprozess: darf NIE zum Fan. Neu generieren lassen.
     denk = looks_like_reasoning(text)

@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import sys
 import threading
 import time
 from typing import Any, Optional
@@ -810,6 +811,8 @@ def set_technical_settings(values, *, audit=None):
                     conn.execute('DELETE FROM settings WHERE key=?', (marker,))
             if audit is not None:
                 _insert_log(conn, *audit)
+    from . import diagnostic_log
+    diagnostic_log.record('technical.settings.committed', fields=sorted(values))
 
 
 def get_setting(key: str, default: Any = None) -> Any:
@@ -837,6 +840,11 @@ def set_setting(key: str, value: Any) -> None:
             (key, json.dumps(value)),
         )
         conn.commit()
+    from . import diagnostic_log
+    details = {'field': key}
+    if key == 'bot_running':
+        details['value'] = bool(value)
+    diagnostic_log.record('autochat.setting.committed', **details)
 
 
 def all_settings() -> dict[str, Any]:
@@ -1336,6 +1344,10 @@ def log_global(level: str, category: str, message: str, detail: str = '') -> Non
 
 
 def log(level: str, category: str, message: str, detail: str = "") -> None:
+    from . import diagnostic_log
+    caller = sys._getframe(1)
+    diagnostic_log.record('autochat.log', level=level, category=category,
+                          module=caller.f_globals.get('__name__'), function=caller.f_code.co_name, line=caller.f_lineno)
     from autoposter.workspaces import is_control_context
     if is_control_context() and _character_owner() is None:
         return log_global(level, category, message, detail)

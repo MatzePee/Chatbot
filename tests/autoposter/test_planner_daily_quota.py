@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import json
 from unittest.mock import AsyncMock
 
 import pytest
@@ -32,6 +33,32 @@ async def test_remaining_capacity_is_shared_across_new_slots_and_repeat_random_r
     assert len(second.slots) == (1 if dry_run else 0)
     assert text.await_count == (0 if dry_run else 1)
 from tests.autoposter.test_duplicates import make_channel
+
+
+@pytest.mark.asyncio
+async def test_debug_record_traces_changed_rate_and_slot_conflict(db, monkeypatch, tmp_path):
+    from app import diagnostic_log
+    from autoposter.api.channels import update_channel
+    from autoposter.schemas import ChannelUpdate, PolicyBase
+
+    monkeypatch.setattr(diagnostic_log, '_path', lambda: tmp_path / 'planner-debug.sqlite3')
+    diagnostic_log.configure(True, 3)
+    channel = await make_channel(db, 'Debug channel')
+    channel.policy.posts_per_day = 1
+    await db.flush()
+    await update_channel(channel.id, ChannelUpdate(policy=PolicyBase(posts_per_day=2, min_gap_minutes=180)), db, None)
+    db.add(Post(channel_id=channel.id, status='scheduled', scheduled_at=moment(12)))
+    await db.flush()
+    monkeypatch.setattr(planner, 'typed_slots', lambda *args: [(moment(13), 'text'), (moment(18), 'text')])
+    result = await planner.fill_calendar(db, channel_ids=[channel.id], dry_run=True)
+    assert len(result.slots) == 1
+    entries = [json.loads(line) for line in diagnostic_log.lines()]
+    changed = next(item for item in entries if item['event'] == 'channel.settings.flushed')
+    assert changed['changes']['posts_per_day'] == {'before': 1, 'after': 2}
+    rejected = next(item for item in entries if item['event'] == 'planner.slot.rejected')
+    assert rejected['reason'] == 'minimum_gap'
+    assert rejected['gap_minutes'] == 180
+    assert rejected['channel_id'] == str(channel.id)
 
 
 import asyncio

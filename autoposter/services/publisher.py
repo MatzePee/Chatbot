@@ -8,6 +8,7 @@ from typing import List, Optional, Sequence, Tuple
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from app import diagnostic_log
 
 from autoposter.adapters import AdapterError, MediaRef, get_adapter
 from autoposter.services.runtime import runtime as settings
@@ -175,36 +176,48 @@ async def publish_post(
     db: AsyncSession, post_id: uuid.UUID, *, force: bool = False
 ) -> Tuple[bool, str]:
     """Einen Post veröffentlichen. Rückgabe: (erfolgreich, Meldung)."""
+    diagnostic_log.record('publish.requested', post_id=post_id, force=force, dry_run=settings.dry_run)
     post = (await db.execute(select(Post).where(Post.id == post_id))).scalar_one_or_none()
     if not post:
+        diagnostic_log.record('publish.blocked', post_id=post_id, reason='post_not_found')
         return False, "Post nicht gefunden"
 
     # Idempotenz: bereits veröffentlicht -> nichts tun.
     if post.status == PostStatus.published.value and post.external_post_id:
+        diagnostic_log.record('publish.blocked', post_id=post_id, reason='already_published')
         return True, "Bereits veröffentlicht"
     if post.status == PostStatus.publishing.value and not force:
+        diagnostic_log.record('publish.blocked', post_id=post_id, reason='already_publishing')
         return False, "Wird bereits veröffentlicht"
 
     channel = (
         await db.execute(select(Channel).where(Channel.id == post.channel_id))
     ).scalar_one_or_none()
     if not channel:
+        diagnostic_log.record('publish.blocked', post_id=post_id, reason='channel_missing')
         post.status = PostStatus.failed.value
         post.error_message = "Kanal fehlt"
         db.add(post)
         return False, post.error_message
 
     uses_delivery = await upload_post.uses_delivery(db, channel)
+    diagnostic_log.record('publish.started', post_id=post_id, channel_id=channel.id, platform=channel.platform,
+                          status=post.status, scheduled_at=post.scheduled_at, attempts=post.attempt_count,
+                          media_count=len(post.media_asset_ids or []), external_delivery=uses_delivery)
     if uses_delivery:
         from autoposter.services import buffer_channels
         if buffer_channels.locked(post):
+            diagnostic_log.record('publish.blocked', post_id=post_id, reason='external_delivery_locked')
             return False, "Externer Versand läuft oder ist unklar. Status prüfen; nicht erneut senden."
     if channel.platform == "telegram" and (post.generation_meta or {}).get("telegram_delivery", {}).get("state") in ("pending", "uncertain"):
+        diagnostic_log.record('publish.blocked', post_id=post_id, reason='telegram_delivery_uncertain')
         return False, "Telegram-Versand unklar; vor weiteren Aktionen Zielkanal manuell prüfen. Nicht erneut senden."
 
     if settings.global_pause:
+        diagnostic_log.record('publish.blocked', post_id=post_id, reason='global_pause')
         return False, "Globaler Stopp aktiv"
     if not channel.is_active or channel.health == ChannelHealth.paused.value:
+        diagnostic_log.record('publish.blocked', post_id=post_id, reason='channel_paused')
         return False, f"Kanal '{channel.display_name}' pausiert"
 
     if channel.platform == "telegram" and not settings.dry_run:
@@ -212,6 +225,7 @@ async def publish_post(
         pending_meta = {**original_meta, "telegram_delivery": {"state":"pending"}}
         claim = await db.execute(update(Post).where(Post.id == post.id, Post.generation_meta == original_meta).values(generation_meta=pending_meta).execution_options(synchronize_session=False))
         if claim.rowcount != 1:
+            diagnostic_log.record('publish.blocked', post_id=post_id, reason='telegram_claim_conflict')
             await db.rollback()
             return False, "Telegram: bereits beansprucht; kein erneuter Versand."
         post.generation_meta = pending_meta
@@ -229,6 +243,7 @@ async def publish_post(
         claim = await db.execute(update(Post).where(Post.id == post.id, Post.generation_meta == original)
             .values(generation_meta=claimed).execution_options(synchronize_session=False))
         if claim.rowcount != 1:
+            diagnostic_log.record('publish.blocked', post_id=post_id, reason='external_claim_conflict')
             await db.rollback()
             return False, "Externer Versand bereits beansprucht."
         post.generation_meta = claimed
@@ -236,6 +251,8 @@ async def publish_post(
     issues = await planner.preflight(db, post)
     blocking = [i for i in issues if i["level"] == "error"]
     if blocking and (not force or uses_delivery):
+        diagnostic_log.record('publish.blocked', post_id=post_id, reason='preflight',
+                              issue_codes=[issue.get('code', 'unknown') for issue in blocking])
         post.status = PostStatus.failed.value
         post.error_message = "; ".join(i["message"] for i in blocking)[:900]
         post.generation_meta = {**(post.generation_meta or {}), "preflight_failure": True}
@@ -259,6 +276,8 @@ async def publish_post(
     await _reset_quota_if_needed(db, channel)
     policy: PostingPolicy = channel.policy or PostingPolicy()
     if channel.quota_used_today >= policy.daily_api_quota and not force:
+        diagnostic_log.record('publish.blocked', post_id=post_id, reason='quota',
+                              quota_used=channel.quota_used_today, quota_limit=policy.daily_api_quota)
         if channel.platform == "telegram":
             post.generation_meta = {**(post.generation_meta or {}),"telegram_delivery":{"state":"rejected"}}
         if uses_delivery:
@@ -306,6 +325,7 @@ async def publish_post(
         )
         channel.last_published_at = post.published_at
         db.add(channel)
+        diagnostic_log.record('publish.finished', post_id=post_id, channel_id=channel.id, outcome='dry_run')
         return True, "Trockenlauf erfolgreich"
 
     # ---------------- Echter Versand ---------------- #
@@ -340,6 +360,9 @@ async def publish_post(
                     raise AdapterError(issue)
         outcome = await adapter.publish(cred, channel, post, refs)
     except AdapterError as exc:
+        diagnostic_log.record('publish.failed', post_id=post_id, channel_id=channel.id, platform=channel.platform,
+                              exception=type(exc).__name__, http_status=exc.status, retryable=exc.retryable,
+                              retry_after=exc.retry_after, needs_reauth=exc.needs_reauth)
         attempt.finished_at = datetime.now(timezone.utc)
         attempt.http_status = exc.status
         attempt.outcome = "error"
@@ -394,6 +417,8 @@ async def publish_post(
         )
         return False, post.error_message
     except Exception as exc:  # pragma: no cover - defensiv
+        diagnostic_log.record('publish.failed', post_id=post_id, channel_id=channel.id, platform=channel.platform,
+                              exception=type(exc).__name__)
         if channel.platform == "telegram":
             exc = RuntimeError("Telegram: unerwarteter Fehler; Versand unklar. Zielkanal manuell prüfen; nicht erneut senden.")
             post.generation_meta = {**(post.generation_meta or {}), "telegram_delivery":{"state":"uncertain"}}
@@ -430,6 +455,8 @@ async def publish_post(
         db.add_all([post, attempt, channel])
         await db.commit()
         message = await buffer_channels.apply_remote(db, post, channel, outcome.raw)
+        diagnostic_log.record('publish.finished', post_id=post_id, channel_id=channel.id,
+                              outcome=attempt.outcome, http_status=attempt.http_status, status=post.status)
         return True, message
     post.status = PostStatus.published.value
     post.published_at = datetime.now(timezone.utc)
@@ -471,6 +498,8 @@ async def publish_post(
 
     from autoposter.services import image_comments
     await db.commit()  # Image success must survive any later comment/config failure.
+    diagnostic_log.record('publish.finished', post_id=post_id, channel_id=channel.id,
+                          outcome=attempt.outcome, http_status=attempt.http_status, status=post.status)
     comment = await image_comments.prepare(db, post, channel, assets)
     await db.commit()
     if comment:

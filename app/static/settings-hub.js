@@ -55,7 +55,7 @@
   let dirty=false,submitting=false
   hub.addEventListener('input',()=>{dirty=true})
   hub.addEventListener('change',()=>{dirty=true})
-  const actions=new Set(['/settings','/settings/shared/ai','/settings/shared/comfyui','/settings/shared/comfyui/lora','/settings/shared/telegram','/settings/shared/updates','/settings/shared/urls','/settings/shared/fanvue'])
+  const actions=new Set(['/settings','/settings/shared/ai','/settings/shared/comfyui','/settings/shared/comfyui/lora','/settings/shared/telegram','/settings/shared/updates','/settings/shared/urls','/settings/shared/fanvue','/settings/shared/debug-log'])
   hub.addEventListener('submit',async event=>{
     const form=event.target
     if(!(form instanceof HTMLFormElement)||!actions.has(new URL(form.action).pathname))return

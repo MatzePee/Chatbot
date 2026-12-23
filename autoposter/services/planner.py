@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from autoposter.services import telegram_paid
+from app import diagnostic_log
 
 import random
 import uuid
@@ -91,16 +92,22 @@ def slots_from_windows(
     local_start = start.astimezone(tz)
     slots: List[datetime] = []
     count = max(1, int(round(per_day)))
+    channel_id = getattr(channel, 'id', None)
 
     for offset in range(days + 1):
         day = (local_start + timedelta(days=offset)).date()
         for window in windows:
             if day.weekday() not in (window.get("dow") or list(range(7))):
+                diagnostic_log.record('planner.window.skipped', channel_id=channel_id, day=day, reason='weekday')
                 continue
             begin = datetime.combine(day, _parse_hhmm(window.get("from", "09:00")), tzinfo=tz)
             end = datetime.combine(day, _parse_hhmm(window.get("to", "22:00")), tzinfo=tz)
             if end <= begin:
+                diagnostic_log.record('planner.window.skipped', channel_id=channel_id, day=day, reason='invalid_window',
+                                      window_start=begin, window_end=end)
                 continue
+            diagnostic_log.record('planner.window', channel_id=channel_id, day=day, window_start=begin,
+                                  window_end=end, requested=count)
             for moment in _random_window_moments(begin, end, count, policy.min_gap_minutes or 0):
                 # Fester Kanal-Versatz gegen zeitgleiche Posts mehrerer Kanäle …
                 moment += timedelta(minutes=policy.stagger_minutes or 0)
@@ -111,6 +118,9 @@ def slots_from_windows(
                     )
                 if begin <= moment <= end and moment.astimezone(timezone.utc) > start:
                     slots.append(moment.astimezone(timezone.utc))
+                else:
+                    diagnostic_log.record('planner.slot.rejected', channel_id=channel_id, slot=moment,
+                                          reason='outside_time_window' if not begin <= moment <= end else 'past')
     return sorted(set(slots))
 
 
@@ -220,6 +230,7 @@ def free_slots(
     *,
     foreign: Sequence[datetime] = (),
     cross_channel_gap_minutes: int = 0,
+    diagnostic_channel_id: Optional[uuid.UUID] = None,
 ) -> List[datetime]:
     """Freie Zeitpunkte auswählen.
 
@@ -234,13 +245,22 @@ def free_slots(
 
     for slot in slots:
         if any(start <= slot <= end for start, end in blackouts):
+            if diagnostic_channel_id:
+                diagnostic_log.record('planner.slot.rejected', channel_id=diagnostic_channel_id, slot=slot, reason='blackout')
             continue
-        if any(abs((slot - other).total_seconds()) < gap.total_seconds() for other in occupied):
+        conflict = next((other for other in occupied if abs((slot - other).total_seconds()) < gap.total_seconds()), None)
+        if conflict is not None:
+            if diagnostic_channel_id:
+                diagnostic_log.record('planner.slot.rejected', channel_id=diagnostic_channel_id, slot=slot,
+                                      reason='minimum_gap', gap_minutes=min_gap_minutes, conflicting_at=conflict)
             continue
-        if cross_channel_gap_minutes and any(
-            abs((slot - other).total_seconds()) < cross.total_seconds() for other in foreign_times
-        ):
-            continue
+        if cross_channel_gap_minutes:
+            conflict = next((other for other in foreign_times if abs((slot - other).total_seconds()) < cross.total_seconds()), None)
+            if conflict is not None:
+                if diagnostic_channel_id:
+                    diagnostic_log.record('planner.slot.rejected', channel_id=diagnostic_channel_id, slot=slot,
+                                          reason='cross_channel_gap', gap_minutes=cross_channel_gap_minutes, conflicting_at=conflict)
+                continue
         accepted.append(slot)
         occupied.append(slot)
         foreign_times.append(slot)
@@ -491,6 +511,8 @@ async def fill_calendar(
         stmt = stmt.where(Channel.id.in_(list(channel_ids)))
     channels = (await db.execute(stmt.order_by(Channel.id))).scalars().all()
     now = datetime.now(timezone.utc)
+    diagnostic_log.record('planner.fill.started', channels=[str(channel.id) for channel in channels],
+                          days=days, dry_run=dry_run, generate_text=generate_text)
 
     for channel in channels:
         if not dry_run:
@@ -526,6 +548,12 @@ async def fill_calendar(
         blackouts = await _blackouts(db, channel.id)
         foreign = await other_channel_times(db, channel.id)
         cross_gap = int(await appconfig.get(db, "cross_channel_min_gap_minutes", 0) or 0)
+        diagnostic_log.record('planner.channel', channel_id=channel.id, channel_name=channel.display_name, platform=channel.platform,
+                              telegram_mode=channel.telegram_mode, telegram_interval_days=channel.telegram_interval_days,
+                              telegram_start_date=channel.telegram_start_date, horizon=horizon,
+                              posts_per_day=policy.posts_per_day, minimum_gap=policy.min_gap_minutes,
+                              cross_channel_gap=cross_gap, jitter=policy.jitter_minutes,
+                              auto_approve=policy.auto_approve, daily_limit=daily_limit, timezone=channel.timezone)
 
         # Slots inklusive ihres erlaubten Posttyps (Bild oder reiner Text).
         typed = typed_slots(channel, policy, now, horizon)
@@ -537,6 +565,7 @@ async def fill_calendar(
                 blackouts,
                 foreign=foreign,
                 cross_channel_gap_minutes=cross_gap,
+                diagnostic_channel_id=channel.id,
             )
         )
         open_slots = [(slot, kind) for slot, kind in typed if slot in allowed]
@@ -557,8 +586,13 @@ async def fill_calendar(
 
         for slot, kind in open_slots:
             local_day = slot.astimezone(tz).date()
-            if not telegram_paid.on_day(channel, local_day): continue
+            if not telegram_paid.on_day(channel, local_day):
+                diagnostic_log.record('planner.slot.rejected', channel_id=channel.id, slot=slot,
+                                      reason='telegram_interval', local_day=local_day)
+                continue
             if daily_counts.get(local_day, 0) >= daily_limit:
+                diagnostic_log.record('planner.slot.rejected', channel_id=channel.id, slot=slot,
+                                      reason='daily_limit', daily_count=daily_counts[local_day], daily_limit=daily_limit)
                 continue  # No media or LLM work for a full channel-local day.
             weekday = slot.astimezone(tz).weekday()
             theme = (plan.themes or {}).get(str(weekday), "") if plan else ""
@@ -583,6 +617,7 @@ async def fill_calendar(
                             db, channel, policy, assets[0], exclude=used_in_run
                         )
                 if not assets:
+                    diagnostic_log.record('planner.media.unavailable', channel_id=channel.id, slot=slot, reason=reason)
                     result.gaps.append(
                         {
                             "channel_id": str(channel.id),
@@ -629,6 +664,9 @@ async def fill_calendar(
             )
 
             daily_counts[local_day] = daily_counts.get(local_day, 0) + 1
+            diagnostic_log.record('planner.slot.selected', channel_id=channel.id, slot=slot, kind=kind,
+                                  audience=audience, media_count=len(assets), daily_count=daily_counts[local_day],
+                                  dry_run=dry_run)
             if dry_run:
                 continue
 
@@ -668,9 +706,11 @@ async def fill_calendar(
                     )
                     variants_payload = generated.variants
                 except BudgetExceeded as exc:
+                    diagnostic_log.record('planner.text.failed', channel_id=channel.id, slot=slot, exception=type(exc).__name__)
                     meta["error"] = str(exc)
                     variants_payload = []
                 except Exception as exc:  # pragma: no cover - defensiv
+                    diagnostic_log.record('planner.text.failed', channel_id=channel.id, slot=slot, exception=type(exc).__name__)
                     meta["error"] = f"Textgenerierung fehlgeschlagen: {exc}"
                     variants_payload = []
             else:
@@ -703,8 +743,12 @@ async def fill_calendar(
             db.add(post)
             await db.flush()
             result.created_post_ids.append(post.id)
+            diagnostic_log.record('planner.post.flushed', channel_id=channel.id, post_id=post.id,
+                                  slot=slot, status=post.status)
             await lifecycle.refresh_assets(db, [a.id for a in assets])
 
+    diagnostic_log.record('planner.fill.finished', slots=len(result.slots), gaps=len(result.gaps),
+                          created=len(result.created_post_ids), dry_run=dry_run)
     return result
 
 
@@ -981,6 +1025,12 @@ async def plan_range(
     if request.channel_ids:
         stmt = stmt.where(Channel.id.in_(list(request.channel_ids)))
     channels = (await db.execute(stmt)).scalars().all()
+    diagnostic_log.record('planner.range.started', channels=[str(channel.id) for channel in channels],
+                          date_from=request.date_from, date_to=request.date_to,
+                          image_posts_per_day=request.image_posts_per_day, text_posts_per_day=request.text_posts_per_day,
+                          subscriber_posts_per_day=request.sub_posts_per_day, follower_posts_per_day=request.free_posts_per_day,
+                          respect_channel_interval=request.respect_channel_interval, fill_gaps_only=request.fill_gaps_only,
+                          dry_run=request.dry_run)
     if not channels:
         return result
 
@@ -1050,7 +1100,9 @@ async def plan_range(
 
         for day in days:
             runs.check(run)
-            if request.respect_channel_interval and not telegram_paid.on_day(channel, day): continue
+            if request.respect_channel_interval and not telegram_paid.on_day(channel, day):
+                diagnostic_log.record('planner.range.day.skipped', channel_id=channel.id, day=day, reason='telegram_interval')
+                continue
             already = existing_by_day.get(day.isoformat(), 0) if request.fill_gaps_only else 0
 
             # Zwei Betriebsarten. Nach Sichtbarkeit geplant wird nur, wenn der
@@ -1069,6 +1121,8 @@ async def plan_range(
                 want_total = request.image_posts_per_day + request.text_posts_per_day
 
             open_count = max(0, want_total - already)
+            diagnostic_log.record('planner.range.day', channel_id=channel.id, channel_name=channel.display_name,
+                                  day=day, requested=want_total, existing=already, open_count=open_count)
             if open_count <= 0:
                 runs.step(run, f"{channel.display_name}: {day:%d.%m.} schon voll",
                           increment=want_total)
@@ -1113,6 +1167,7 @@ async def plan_range(
             usable = free_slots(
                 candidates, taken + siblings, min_gap, blackouts,
                 foreign=foreign, cross_channel_gap_minutes=cross_gap,
+                diagnostic_channel_id=channel.id,
             )
 
             # Zufällige Slots über das Tagesfenster; Mindestabstand und
@@ -1150,6 +1205,7 @@ async def plan_range(
                 if slot <= now:
                     # Vergangene Zeitpunkte überspringen, ohne den Typ zu
                     # verbrauchen – sonst rutscht ein Bildpost zum Textpost.
+                    diagnostic_log.record('planner.slot.rejected', channel_id=channel.id, slot=slot, reason='past')
                     continue
                 kind, wanted_audience = pending[0]
 
@@ -1176,6 +1232,8 @@ async def plan_range(
                             keep_set_order=set_mode(channel, policy) != "together",
                         )
                     if not assets:
+                        diagnostic_log.record('planner.range.media.unavailable', channel_id=channel.id, slot=slot,
+                                              explicit_media=bool(request.media_choice_id), tag_filter=bool(request.tags_any))
                         result.gaps.append(
                             {
                                 "channel_id": str(channel.id),
@@ -1239,6 +1297,8 @@ async def plan_range(
                 # Damit die nächsten Slots dieses Laufs den Abstand einhalten.
                 taken.append(slot)
                 foreign.append(slot)
+                diagnostic_log.record('planner.range.slot.selected', channel_id=channel.id, slot=slot, kind=kind,
+                                      media_count=len(assets), audience=audience, dry_run=request.dry_run)
 
                 if request.dry_run:
                     runs.step(run)
@@ -1272,9 +1332,11 @@ async def plan_range(
                         variants_payload = generated.variants
                         meta.update({"model": generated.model, "cost_usd": generated.cost_usd})
                     except BudgetExceeded as exc:
+                        diagnostic_log.record('planner.range.text.failed', channel_id=channel.id, slot=slot, exception=type(exc).__name__)
                         meta["error"] = str(exc)
                         runs.note(run, f"Text nicht erzeugt: {exc}")
                     except Exception as exc:  # pragma: no cover - defensiv
+                        diagnostic_log.record('planner.range.text.failed', channel_id=channel.id, slot=slot, exception=type(exc).__name__)
                         meta["error"] = f"Textgenerierung fehlgeschlagen: {exc}"
                         runs.note(run, f"Text nicht erzeugt: {str(exc)[:160]}")
 
@@ -1304,6 +1366,8 @@ async def plan_range(
                 db.add(post)
                 await db.flush()
                 result.created_post_ids.append(post.id)
+                diagnostic_log.record('planner.range.post.flushed', channel_id=channel.id, post_id=post.id,
+                                      slot=slot, status=post.status)
                 if not body_text:
                     result.text_failed.append(post.id)
                 await lifecycle.refresh_assets(db, [a.id for a in assets])
@@ -1347,4 +1411,6 @@ async def plan_range(
         )
 
     result.slots.sort(key=lambda s: s.scheduled_at)
+    diagnostic_log.record('planner.range.finished', slots=len(result.slots), gaps=len(result.gaps),
+                          created=len(result.created_post_ids), dry_run=request.dry_run)
     return result

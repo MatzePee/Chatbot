@@ -5,6 +5,7 @@ import json
 from dataclasses import dataclass
 import httpx
 from PIL import Image
+from app import diagnostic_log
 from .base import AccountInfo, AdapterError, ExternalActionBlocked, ChannelLimits, MediaRef, PublishResult, http_client
 
 import logging
@@ -74,7 +75,9 @@ class TelegramAdapter:
                 raise ValueError()
         except ExternalActionBlocked:
             raise  # The request hook rejected this before transmission.
-        except Exception:  # Provider/transport exceptions may embed the secret URL.
+        except Exception as exc:  # Provider/transport exceptions may embed the secret URL.
+            diagnostic_log.record('telegram.request.failed', method=method, exception=type(exc).__name__,
+                                  delivery_uncertain=sending)
             error = TelegramUncertain if sending else AdapterError
             raise error('Telegram: Versand unklar; keine automatische Wiederholung. Zielkanal vor weiteren Aktionen manuell prüfen.' if sending else 'Telegram: keine eindeutige API-Antwort.') from None
         if response.status_code != 200 or body.get('ok') is not True:
@@ -82,10 +85,13 @@ class TelegramAdapter:
             if not isinstance(code, int):
                 code = response.status_code
             delay = body.get('parameters', {}).get('retry_after')
+            diagnostic_log.record('telegram.request.rejected', method=method, http_status=response.status_code,
+                                  error_code=code, retry_after=delay if isinstance(delay, int) else None)
             if sending and (response.status_code >= 500 or body.get('ok') is not False):
                 raise TelegramUncertain('Telegram: Versand unklar (Serverantwort); Zielkanal manuell prüfen.')
             raise AdapterError(f'Telegram: Anfrage abgelehnt ({code}). Token, Zielkanal und Bot-Rechte prüfen.' + (f' Wartezeit: {delay}s.' if isinstance(delay,int) else ''), status=code, retry_after=delay, needs_reauth=code == 401)
         if 'result' not in body:
+            diagnostic_log.record('telegram.request.failed', method=method, reason='missing_result', delivery_uncertain=sending)
             error = TelegramUncertain if sending else AdapterError
             raise error('Telegram: unvollständige API-Antwort; Zielkanal manuell prüfen.')
         return body['result']

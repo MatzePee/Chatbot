@@ -8,7 +8,7 @@ import httpx
 from autoposter.adapters.base import ExternalActionBlocked
 from autoposter.services.runtime import assert_autochat_action_allowed
 
-from . import db, persona_context
+from . import db, diagnostic_log, guardrails, persona_context
 from .llm_providers import PROVIDERS, VENICE_BASE_URL, VENICE_MODELS, active_provider, venice_payload
 
 
@@ -91,17 +91,32 @@ def build_messages(system_prompt: str, history: list[dict[str, Any]], me_uuid: s
             continue
         sender_uuid = (msg.get("sender") or {}).get("uuid", "")
         role = "assistant" if sender_uuid == me_uuid else "user"
+        # Bereits gesendete Rohausgaben wuerden dem Modell als Vorlage dienen.
+        # Nur eigene fehlerhafte Ausgaben aus dem Prompt lassen; der tatsaechliche
+        # Fanvue-Verlauf und Nachrichten des Fans bleiben erhalten.
+        if role == "assistant" and guardrails.finds_model_artifacts(text):
+            continue
         messages.append({"role": role, "content": text})
     return messages
 
 
 def _completion(provider: str, *, headers: dict, json: dict, timeout: int):
-    if provider == "venice":
-        headers = {key: value for key, value in headers.items()
-                   if key not in {"HTTP-Referer", "X-Title"}}
-        return _post(f"{VENICE_BASE_URL}/chat/completions", headers=headers,
-                     json=venice_payload(json), timeout=timeout)
-    return _post(OPENROUTER_URL, headers=headers, json=json, timeout=timeout)
+    started = time.monotonic()
+    try:
+        if provider == "venice":
+            headers = {key: value for key, value in headers.items()
+                       if key not in {"HTTP-Referer", "X-Title"}}
+            response = _post(f"{VENICE_BASE_URL}/chat/completions", headers=headers,
+                             json=venice_payload(json), timeout=timeout)
+        else:
+            response = _post(OPENROUTER_URL, headers=headers, json=json, timeout=timeout)
+    except Exception as exc:
+        diagnostic_log.record('ai.request.failed', area='autochat', provider=provider, exception=type(exc).__name__,
+                              duration_ms=round((time.monotonic() - started) * 1000))
+        raise
+    diagnostic_log.record('ai.response', area='autochat', provider=provider, http_status=response.status_code,
+                          duration_ms=round((time.monotonic() - started) * 1000))
+    return response
 
 
 def resolve_model(task: str, *, provider: str | None = None) -> tuple[str, str]:

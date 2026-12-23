@@ -6,6 +6,7 @@ by the immutable context. Provider/LLM work runs outside the DB transaction.
 """
 from __future__ import annotations
 import time
+from app import diagnostic_log
 from uuid import UUID, uuid4
 from sqlalchemy import select, update, insert
 from autoposter import db as database
@@ -58,10 +59,13 @@ async def invoke(character_id, name, function, *args, **kwargs):
     with character_context(owner):
         claim = await _state(owner, name, claim=True)
         if claim is None:
+            diagnostic_log.record('job.skipped', job=name, reason='busy')
             return {'status':'busy'}
         result = None
         error = None
         try:
+            started = time.monotonic()
+            diagnostic_log.record('job.started', job=name)
             from autoposter.services.runtime import load as load_runtime
             from autoposter.services.appconfig import refresh_snapshot
             async with database.SessionLocal() as session:
@@ -74,6 +78,9 @@ async def invoke(character_id, name, function, *args, **kwargs):
             raise
         finally:
             await _state(owner, name, token=claim['token'], result=result, error=error)
+            counters = {key: value for key, value in (result or {}).items() if type(value) in (bool, int, float)} if isinstance(result, dict) else {}
+            diagnostic_log.record('job.finished', job=name, exception=error, counters=counters,
+                                  duration_ms=round((time.monotonic() - started) * 1000))
 
 
 async def job_status(name):

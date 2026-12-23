@@ -7,6 +7,7 @@ _character_bootstrap()
 
 import re as _re
 import secrets
+import sqlite3
 import subprocess
 import threading
 import time
@@ -14,7 +15,7 @@ from datetime import datetime
 from urllib.parse import quote as _q
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.middleware.sessions import SessionMiddleware
@@ -23,7 +24,7 @@ from starlette.concurrency import run_in_threadpool
 from .preview import enabled as preview_enabled, install_network_guard, PreviewMiddleware, PreviewNetworkBlocked, MESSAGE, status as preview_status
 install_network_guard()
 
-from . import csv_import, db, default_docs, deployment, fanvue, fanvue_comments, memory, openrouter, poller
+from . import csv_import, db, default_docs, deployment, diagnostic_log, fanvue, fanvue_comments, memory, openrouter, poller
 from .character_state import CharacterDict
 from .character_tasks import CharacterThread
 
@@ -31,6 +32,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 templates = Jinja2Templates(directory=os.path.join(BASE_DIR, "templates"))
 
 app = FastAPI(title="MP CreatorStudio")
+app.add_middleware(diagnostic_log.DiagnosticMiddleware)
 app.add_middleware(PreviewMiddleware)
 app.add_middleware(
     SessionMiddleware,
@@ -78,6 +80,8 @@ templates.env.filters["fdate"] = _fmt_isodate
 
 @app.on_event("startup")
 def _startup() -> None:
+    diagnostic_log.install_handler()
+    diagnostic_log.record('service.started')
     from tools.backup import backup, repository_root
     backup(repository_root(db.DATA_DIR))
     if os.environ.get('MP_CHARACTERS_ENABLED') != '1':
@@ -2054,10 +2058,40 @@ def shared_settings_page(request: Request, saved: str = "", section: str = "shar
     if section == "shared" and request.query_params.get("view") == "system":
         from autoposter.services import video_tools
         ctx["missing_video_tools"] = [name for name, path in video_tools.paths().items() if not path]
+        try:
+            ctx['debug_log'] = diagnostic_log.status()
+        except (OSError, sqlite3.Error):
+            ctx['debug_log'] = None
     from .llm_providers import PROVIDERS, VENICE_MODELS
     ctx.update(s=values, saved=saved, workspace_area="settings",
                settings_section=section, llm_providers=PROVIDERS, venice_models=VENICE_MODELS)
     return templates.TemplateResponse("autopost_settings.html" if section != "shared" else "shared_settings.html", ctx)
+
+
+@app.post('/settings/shared/debug-log', dependencies=[Depends(_settings_admin)])
+def save_debug_log(request: Request, enabled: bool = Form(False),
+                   days: int = Form(diagnostic_log.DEFAULT_DAYS, ge=1, le=diagnostic_log.MAX_DAYS)):
+    try:
+        diagnostic_log.configure(enabled, days)
+    except (OSError, sqlite3.Error) as exc:
+        raise HTTPException(503, 'Debug-Log konnte nicht gespeichert werden.') from exc
+    owner = request.query_params.get('character_id', '')
+    return RedirectResponse(f'/settings/shared?view=system&saved=settings&character_id={_q(owner, safe="")}#debug-log', status_code=303)
+
+
+@app.get('/settings/shared/debug-log/download', dependencies=[Depends(_settings_admin)])
+def download_debug_log():
+    try:
+        log_status = diagnostic_log.status()
+    except (OSError, sqlite3.Error) as exc:
+        raise HTTPException(503, 'Debug-Log konnte nicht gelesen werden.') from exc
+    if not log_status['entries']:
+        raise HTTPException(404, 'Noch kein Debug-Log vorhanden.')
+    stamp = datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
+    return StreamingResponse(diagnostic_log.lines(), media_type='application/x-ndjson', headers={
+        'Content-Disposition': f'attachment; filename="creatorstudio-debug-{stamp}.jsonl"',
+        'Cache-Control': 'no-store',
+    })
 
 
 @app.post("/settings/shared/fanvue")

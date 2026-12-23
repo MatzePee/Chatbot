@@ -13,6 +13,7 @@ import os
 import asyncio
 import logging
 import random
+from app import diagnostic_log
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Optional
@@ -57,7 +58,13 @@ def default_jobs() -> List[Job]:
 
 async def dispatch_tick(job: Job) -> Dict[str, Any]:
     if os.environ.get('MP_CHARACTERS_ENABLED') != '1':
-        return await job.func()
+        started = datetime.now(timezone.utc)
+        diagnostic_log.record('job.started', job=job.name)
+        result = await job.func()
+        counters = {key: value for key, value in result.items() if type(value) in (bool, int, float)} if isinstance(result, dict) else {}
+        diagnostic_log.record('job.finished', job=job.name, counters=counters,
+                              duration_ms=round((datetime.now(timezone.utc) - started).total_seconds() * 1000))
+        return result
     from autoposter import character_dispatch
     owners = await character_dispatch.active_ids()
     failures = 0

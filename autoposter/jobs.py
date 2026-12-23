@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy import select
+from app import diagnostic_log
 
 from autoposter.services.runtime import runtime as settings
 from autoposter.db import session_scope
@@ -106,6 +107,7 @@ async def dispatch_due_posts(*, inline: bool = True, limit: int = 50) -> Dict[st
     inline=False -> nur markieren, die IDs zurückgeben (Celery reiht sie ein)
     """
     if settings.global_pause:
+        diagnostic_log.record('dispatch.skipped', reason='global_pause')
         return {"paused": True, "dispatched": 0, "post_ids": []}
 
     async with session_scope() as db:
@@ -113,6 +115,7 @@ async def dispatch_due_posts(*, inline: bool = True, limit: int = 50) -> Dict[st
         await deliver_pending(db)
         posts = await publisher.due_posts(db, limit=limit)
         post_ids = [p.id for p in posts]
+        diagnostic_log.record('dispatch.due', posts=[str(post_id) for post_id in post_ids], count=len(post_ids), inline=inline)
         for post in posts:
             post.status = PostStatus.publishing.value
             db.add(post)
@@ -154,6 +157,7 @@ async def generate_plan(days: int = 14) -> Dict[str, Any]:
     nachgeholt. Posts und Tagesmarke werden in einer Transaktion gespeichert.
     """
     if settings.global_pause:
+        diagnostic_log.record('autoplan.skipped', reason='global_pause')
         return {"paused": True}
     async with session_scope() as db:
         # A transaction-owned lock serializes both scheduler backends. The day
@@ -164,6 +168,7 @@ async def generate_plan(days: int = 14) -> Dict[str, Any]:
         gate = await locked_setting(db, 'auto_plan_daily_gate')
         values = await appconfig.get_all(db, use_cache=False)
         if not values.get("auto_plan_enabled", False):
+            diagnostic_log.record('autoplan.skipped', reason='disabled')
             return {"skipped": "automatisches Nachplanen ist ausgeschaltet"}
 
         # Poll each minute; the calendar date, not elapsed hours, is the gate.
@@ -172,6 +177,7 @@ async def generate_plan(days: int = 14) -> Dict[str, Any]:
         now = datetime.now(timezone.utc)
         today = now.astimezone(ZoneInfo("Europe/Berlin")).date()
         if (gate.value or {}).get('completed_day', '') >= today.isoformat():
+            diagnostic_log.record('autoplan.skipped', reason='daily_gate', local_day=today)
             return {"skipped": "heutiger Mitternachtslauf bereits erledigt"}
         last_raw = str(values.get("auto_plan_last_run") or "")
         if last_raw:
@@ -180,6 +186,7 @@ async def generate_plan(days: int = 14) -> Dict[str, Any]:
                 if last.tzinfo is None:
                     last = last.replace(tzinfo=timezone.utc)
                 if last.astimezone(ZoneInfo("Europe/Berlin")).date() >= today:
+                    diagnostic_log.record('autoplan.skipped', reason='last_run_today', local_day=today)
                     return {"skipped": "heutiger Mitternachtslauf bereits erledigt"}
             except (ValueError, TypeError):
                 pass  # unlesbarer Zeitstempel -> jetzt laufen und neu setzen
@@ -191,9 +198,12 @@ async def generate_plan(days: int = 14) -> Dict[str, Any]:
         )).scalars().all())
         # Eine leere Auswahl darf nicht als „alle Kanäle“ beim Planer ankommen.
         if not channel_ids:
+            diagnostic_log.record('autoplan.skipped', reason='no_enabled_channels')
             return {"skipped": "kein Kanal für automatisches Nachplanen eingeschaltet"}
 
         days = int(values.get("auto_plan_days") or days)
+        diagnostic_log.record('autoplan.started', days=days, local_day=today,
+                              channels=[str(channel_id) for channel_id in channel_ids])
         result = await planner.fill_calendar(db, channel_ids=channel_ids, days=days, dry_run=False)
         gate.value = {'completed_day': today.isoformat(), 'started_at': now.isoformat()}
         await appconfig.set_many(db, {"auto_plan_last_run": now.isoformat()})

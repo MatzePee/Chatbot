@@ -569,6 +569,7 @@ class LlmClient:
         last_error: Optional[Exception] = None
 
         from autoposter.services.runtime import guard_generation_request
+        from app import diagnostic_log
         async with httpx.AsyncClient(timeout=httpx.Timeout(settings.llm_timeout_seconds),
                                      event_hooks={'request': [guard_generation_request]}) as client:
             for candidate in models_to_try:
@@ -581,6 +582,8 @@ class LlmClient:
                             headers=headers,
                             content=json.dumps(request_body),
                         )
+                        diagnostic_log.record('ai.response', area='autopost', provider=provider,
+                                              http_status=resp.status_code, fallback=candidate != model)
                         if resp.status_code != 400:
                             break
 
@@ -607,6 +610,8 @@ class LlmClient:
                         continue
                     payload = resp.json()
                 except httpx.HTTPError as exc:  # pragma: no cover
+                    diagnostic_log.record('ai.request.failed', area='autopost', provider=provider,
+                                          exception=type(exc).__name__, fallback=candidate != model)
                     last_error = exc
                     continue
 

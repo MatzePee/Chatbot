@@ -323,6 +323,8 @@ async def update_runtime(
     _: User = Depends(require_admin),
 ) -> Dict[str, Any]:
     """Kill-Switch und Trockenlauf zur Laufzeit umschalten."""
+    from app import diagnostic_log
+    before = {'dry_run': settings.dry_run, 'global_pause': settings.global_pause}
     if "dry_run" in payload:
         settings.dry_run = bool(payload["dry_run"])
     if "global_pause" in payload:
@@ -337,6 +339,7 @@ async def update_runtime(
         db.add(row)
     else:
         db.add(AppSetting(key="runtime", value=value))
+    diagnostic_log.record('runtime.settings.changed', before=before, after=value)
     return value
 
 
@@ -441,12 +444,18 @@ async def save_integrations(
     _: User = Depends(require_admin),
 ) -> Dict[str, Any]:
     from autoposter.services.settings_transaction import SettingsTransactionUnsupported
+    from app import diagnostic_log
     try:
         values = await appconfig.set_many(db, payload)
     except SettingsTransactionUnsupported as exc:
         raise HTTPException(409, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+    planning_fields = ('auto_plan_enabled', 'auto_plan_days', 'auto_plan_interval_hours',
+                       'cross_channel_min_gap_minutes', 'inventory_warn_days')
+    diagnostic_log.record('integrations.settings.changed', fields=sorted(set(payload) & appconfig.FIELDS.keys()),
+                          planning={key: values[key] for key in planning_fields
+                                    if key in payload and type(values.get(key)) in (bool, int, float)})
     return appconfig.mask(values)
 
 
