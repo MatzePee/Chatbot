@@ -857,6 +857,19 @@ def _send_draft(draft_id: int) -> bool:
     if not text:
         db.update_draft(draft_id, status="failed", error="Leerer Text")
         return False
+    # Auch schon vor dem Update geplante Kopien abfangen. Ein alter Neuversuch
+    # kann die Reaktivierungsmarkierung bereits verloren haben.
+    repeat_flagged = _REPEAT_NOTE in (draft["guardrail_note"] or "")
+    if _duplicate_before_send(draft, text):
+        note = draft["guardrail_note"] or ""
+        if not repeat_flagged:
+            note = " | ".join(filter(None, [note, _REPEAT_NOTE]))
+        db.update_draft(draft_id, status="pending", auto_send=0, scheduled_send_at=None,
+                        guardrail_note=note, error=_REPEAT_NOTE)
+        diagnostic_log.record("autochat.send.duplicate_blocked", draft_id=draft_id,
+                              user_uuid=draft["user_uuid"], is_reactivation=_is_reactivation(draft))
+        db.log("warn", "send", f"Versand von Draft #{draft_id} gestoppt", _REPEAT_NOTE)
+        return False
     # Letzte Sperre vor dem Absenden. Die Guardrails pruefen beim ERZEUGEN - hier
     # steht der Text, der tatsaechlich rausgeht, egal auf welchem Weg er
     # entstanden ist (Freigabe von Hand, aelterer Entwurf aus der Zeit vor dieser
@@ -1066,6 +1079,29 @@ def _purchase_import_worker(rows: list, check_api: bool) -> None:
 
 # ------------------------------------------------------------ Reaktivierung
 _REACTIVATION_MARK = "(proaktive Reaktivierung)"
+_REPEAT_NOTE = "Wiederholung einer eigenen Nachricht – bitte neu formulieren"
+
+
+def _same_message(text: str, previous: str) -> bool:
+    return bool(text.strip()) and text.casefold().split() == (previous or "").casefold().split()
+
+
+def _repeats_sent_text(user_uuid: str, text: str, inbound_uuid: str | None = None) -> bool:
+    """For ordinary retries only compare replies to the very same fan message."""
+    previous = db.last_sent_draft(user_uuid)
+    if not previous or (inbound_uuid is not None and previous["inbound_uuid"] != inbound_uuid):
+        return False
+    return _same_message(text, previous["edited_text"] or previous["generated_text"])
+
+
+def _duplicate_before_send(draft: Any, text: str) -> bool:
+    if _REPEAT_NOTE in (draft["guardrail_note"] or "") and not _draft_is_edited(draft):
+        return True
+    if _is_reactivation(draft):
+        return _repeats_sent_text(draft["user_uuid"], text)
+    if draft["regen_count"] and draft["inbound_uuid"] and not draft["is_ppv"] and not _draft_is_edited(draft):
+        return _repeats_sent_text(draft["user_uuid"], text, draft["inbound_uuid"])
+    return False
 
 # Opener-Vibes fuer Reaktivierungen (nur Beispiele fuer den Ton). Pro Nachricht werden
 # einige zufaellig gezogen, damit nicht jede Reaktivierung gleich beginnt. WICHTIG: die
@@ -1255,8 +1291,9 @@ def _open_loop_hint(user_uuid: str) -> str:
             f"gerade unpassend wirkt, ignoriere es und nimm ein anderes.")
 
 
-def _create_reactivation_draft(chat: Any, me_uuid: str, folder: str,
-                               manual: bool = False) -> None:
+def _generate_reactivation(chat: Any, me_uuid: str, messages_chrono: list,
+                           has_media: bool, interactive: bool = False) -> tuple[str, str, str | None]:
+    """Use the same re-engagement instructions and duplicate check on every attempt."""
     uuid = chat["user_uuid"]
     handle = chat["handle"] or ""
     system_prompt = chat["persona_override"] or db.get_setting("system_prompt", "")
@@ -1276,17 +1313,6 @@ def _create_reactivation_draft(chat: Any, me_uuid: str, folder: str,
     else:
         name_hint = (" Es ist KEIN echter Vorname bekannt: verwende dann GAR KEINEN Namen "
                      "und keine namentliche Anrede.")
-    # Verlauf holen – auch zur Sprach-Erkennung, damit die Beispiel-Opener in der
-    # SPRACHE DES FANS sind (sonst zieht das Modell in die falsche Sprache).
-    try:
-        result = fanvue.list_messages(uuid, size=int(db.get_setting("history_messages", 15)),
-                                      mark_as_read=False)
-        messages_chrono = list(reversed(result.get("data", [])))
-    except fanvue.FanvueError:
-        messages_chrono = []
-        diagnostic_log.record("autochat.reactivation.history_failed", user_uuid=uuid)
-    _record_chat_history(uuid, me_uuid, messages_chrono, "reactivation", manual=manual,
-                         last_inbound_uuid=chat["last_inbound_uuid"], last_inbound_at=chat["last_inbound_at"])
     lang = _fan_language(messages_chrono, me_uuid)
     examples = _reactivation_examples(greet_name, lang)
     # Struktur fest vorgeben: erst begruessen/Opener MIT ANREDE, dann Bezug aufs letzte Thema.
@@ -1323,10 +1349,46 @@ def _create_reactivation_draft(chat: Any, me_uuid: str, folder: str,
         # Der Anrede-Name soll in der Reaktivierung ausdruecklich vorkommen duerfen
         if greet_name:
             banned = [b for b in banned if b != greet_name.lower()]
-    generated = _generate(sys, messages_chrono, me_uuid, fan_notes, banned,
-                          fan_memory=fan_memory)
+    instruction = ("Du beginnst nach einer Pause ein neues Gespräch. Die letzte Fan-Nachricht "
+                   "wurde bereits beantwortet. Schreibe einen neuen, kurzen Einstieg in der "
+                   "Sprache des Fans. Wiederhole keine deiner bisherigen Nachrichten.")
+    for attempt in range(2):
+        generated = _generate(sys, messages_chrono, me_uuid, fan_notes, banned,
+                              fan_memory=fan_memory, retry_delay=0 if interactive else None,
+                              final_note=instruction)
+        clean_text, note = guardrails.check_outgoing(generated, has_media=has_media)
+        repeated_in_history = any(
+            me_uuid and (msg.get("sender") or {}).get("uuid") == me_uuid
+            and _same_message(clean_text, msg.get("text") or "")
+            for msg in messages_chrono
+        )
+        if not repeated_in_history and not _repeats_sent_text(uuid, clean_text):
+            return generated, clean_text, note
+        diagnostic_log.record("autochat.reactivation.duplicate", user_uuid=uuid,
+                              source="history" if repeated_in_history else "sent_draft",
+                              action="hold" if attempt else "retry")
+        if attempt == 0:
+            instruction += " Der letzte Versuch war eine Kopie. Wähle einen anderen Einstieg und ein neues Thema."
+    return generated, clean_text, " | ".join(filter(None, [note, _REPEAT_NOTE]))
+
+
+def _create_reactivation_draft(chat: Any, me_uuid: str, folder: str,
+                               manual: bool = False) -> None:
+    uuid = chat["user_uuid"]
+    handle = chat["handle"] or ""
+    try:
+        result = fanvue.list_messages(uuid, size=int(db.get_setting("history_messages", 15)),
+                                      mark_as_read=False)
+        messages_chrono = list(reversed(result.get("data", [])))
+    except fanvue.FanvueError:
+        messages_chrono = []
+        diagnostic_log.record("autochat.reactivation.history_failed", user_uuid=uuid)
+    _record_chat_history(uuid, me_uuid, messages_chrono, "reactivation", manual=manual,
+                         last_inbound_uuid=chat["last_inbound_uuid"], last_inbound_at=chat["last_inbound_at"])
+    anchor = next((msg.get("uuid") for msg in reversed(messages_chrono)
+                   if (msg.get("sender") or {}).get("uuid") == uuid and msg.get("uuid")), None)
     media = _reactivation_media(folder, uuid)
-    clean_text, note = guardrails.check_outgoing(generated, has_media=bool(media))
+    generated, clean_text, note = _generate_reactivation(chat, me_uuid, messages_chrono, bool(media))
     mode = _effective_mode(chat)
     # Manuell ausgeloest -> immer in die Freigabe (kein Delay), damit der Creator
     # die Nachricht sofort pruefen und senden kann.
@@ -1341,7 +1403,7 @@ def _create_reactivation_draft(chat: Any, me_uuid: str, folder: str,
     tag = "Reaktivierung (manuell)" if manual else "Reaktivierung"
     draft_id = db.create_draft(
         user_uuid=uuid, handle=handle, display_name=chat["display_name"],
-        incoming_text=_REACTIVATION_MARK, generated_text=generated,
+        incoming_text=_REACTIVATION_MARK, inbound_uuid=anchor, generated_text=generated,
         edited_text=clean_text, status="pending", auto_send=1 if auto else 0,
         scheduled_send_at=scheduled,
         guardrail_note=(tag + (" | " + note if note else "")),
@@ -1416,6 +1478,7 @@ _HUMAN_ONLY_NOTES = ("eskalations-stichwort",)
 # Guardrails, die einen Entwurf blockieren, aber NICHT durch eine
 # Neugenerierung heilbar sind - hier hilft nur Handarbeit.
 _MANUAL_ONLY_NOTES = (
+    _REPEAT_NOTE.lower(),
     "verbotenes wort",
     "erfundene preisangabe",
     "kündigt",          # "Kuendigt ... an, es haengt aber kein Content an"
@@ -1470,7 +1533,7 @@ def requires_manual_intervention(draft: Any) -> bool:
 def _is_broken(draft: Any) -> bool:
     """Draft unsendbar, aber durch Neugenerierung reparierbar?"""
     note = (draft["guardrail_note"] or "").lower()
-    if any(k in note for k in _HUMAN_ONLY_NOTES):
+    if _REPEAT_NOTE.lower() in note or any(k in note for k in _HUMAN_ONLY_NOTES):
         return False
     if not (draft["generated_text"] or "").strip():
         return True
@@ -1525,7 +1588,19 @@ def _newer_fan_messages(draft: Any, messages_chrono: list, me_uuid: str) -> list
     else:
         tail = messages_chrono[idx + 1:]
 
+    if _is_reactivation(draft):
+        return [m for m in tail if (m.get("sender") or {}).get("uuid") == draft["user_uuid"]]
     return [m for m in tail if (m.get("sender") or {}).get("uuid", "") != me_uuid]
+
+
+def _cancel_reactivation_if_answered(draft, newer: list) -> bool:
+    if not newer or not _is_reactivation(draft):
+        return False
+    if db.save_regeneration(draft, dict(status="rejected", auto_send=0, scheduled_send_at=None,
+                                        error="Fan hat zwischenzeitlich geantwortet")):
+        diagnostic_log.record("autochat.reactivation.cancelled", user_uuid=draft["user_uuid"],
+                              draft_id=draft["id"], source="history", inbound_uuid=newer[-1].get("uuid"))
+    return True
 
 
 def regenerate_draft(draft_id: int, reason: str = "", interactive: bool = False) -> bool:
@@ -1566,6 +1641,10 @@ def _regenerate_from_history(draft, messages_chrono, reason, interactive=False):
         return False
 
     chat = db.get_chat(user_uuid)
+    newer = _newer_fan_messages(draft, messages_chrono, me_uuid)
+    if _cancel_reactivation_if_answered(draft, newer):
+        return False
+    reactivation = _is_reactivation(draft)
     system_prompt = db.get_setting("system_prompt", "")
     fan_notes = ""
     if chat:
@@ -1574,7 +1653,7 @@ def _regenerate_from_history(draft, messages_chrono, reason, interactive=False):
         fan_notes = chat["notes"] or ""
 
     banned: list[str] = []
-    if db.get_setting("anti_ai_enabled", True):
+    if not reactivation and db.get_setting("anti_ai_enabled", True):
         last_out = ""
         for m in reversed(messages_chrono):
             if (m.get("sender") or {}).get("uuid", "") == me_uuid:
@@ -1595,26 +1674,33 @@ def _regenerate_from_history(draft, messages_chrono, reason, interactive=False):
     last_fan = next((m for m in reversed(messages_chrono)
                      if (m.get("sender") or {}).get("uuid", "") != me_uuid), None)
 
-    count = _attempts_for_message(draft, last_fan or {}) + 1
-    attempt_uuid = last_fan.get("uuid") if last_fan else draft["inbound_uuid"]
+    if reactivation:
+        count = (draft["regen_count"] or 0) + 1
+        attempt_uuid = draft["inbound_uuid"]
+    else:
+        count = _attempts_for_message(draft, last_fan or {}) + 1
+        attempt_uuid = last_fan.get("uuid") if last_fan else draft["inbound_uuid"]
     try:
-        generated = _generate(system_prompt, messages_chrono, me_uuid, fan_notes, banned,
-                              task=task, retry_delay=0 if interactive else None,
-                              fan_memory=_fan_memory(user_uuid))
+        has_media = is_ppv or bool(json.loads(draft["ppv_media_uuids"] or "[]"))
+        if reactivation and not is_ppv:
+            generated, clean_text, note = _generate_reactivation(
+                chat, me_uuid, messages_chrono, has_media, interactive)
+        else:
+            generated = _generate(system_prompt, messages_chrono, me_uuid, fan_notes, banned,
+                                  task=task, retry_delay=0 if interactive else None,
+                                  fan_memory=_fan_memory(user_uuid))
+            if is_ppv:
+                generated = re.sub(r"(?i)\bsets?\b", "PPV", generated)
+            clean_text, note = guardrails.check_outgoing(generated, has_media=has_media)
     except Exception as exc:  # noqa: BLE001 - nie den Zyklus abbrechen
         db.log("error", "generate", f"Regenerate fehlgeschlagen ({handle})", str(exc))
         db.save_regeneration(draft, dict(last_check_at=now, last_regen_at=now,
                                          regen_count=count, regen_inbound_uuid=attempt_uuid))
         return False
 
-    if is_ppv:
-        generated = re.sub(r"(?i)\bsets?\b", "PPV", generated)
-    has_media = is_ppv or bool(json.loads(draft["ppv_media_uuids"] or "[]"))
-    clean_text, note = guardrails.check_outgoing(generated, has_media=has_media)
     # Eine Eskalation bleibt auch bei späteren Neuversuchen freigabepflichtig.
     escalation_notes = [part for part in (draft["guardrail_note"] or "").split(" | ")
                         if "eskalations-stichwort" in part.lower()]
-    newer = _newer_fan_messages(draft, messages_chrono, me_uuid)
     for message in newer:
         keyword = guardrails.incoming_needs_escalation(message.get("text") or "")
         if keyword:
@@ -1641,7 +1727,7 @@ def _regenerate_from_history(draft, messages_chrono, reason, interactive=False):
     if ok or attempt_uuid != draft["inbound_uuid"]:
         fields["notified_at"] = None
     # Bezugspunkt mitziehen, damit der Draft nicht sofort wieder als veraltet gilt
-    if last_fan is not None:
+    if last_fan is not None and not reactivation:
         fields["incoming_text"] = (last_fan.get("text") or "").strip()
     fields["inbound_uuid"] = attempt_uuid if newer else draft["inbound_uuid"]
     # Bearbeiteten Text NIE ueberschreiben (Nutzerentscheidung)
@@ -1664,7 +1750,15 @@ def _regenerate_from_history(draft, messages_chrono, reason, interactive=False):
     #   - Manuell angestossen: wer in der Queue auf "Neu generieren" klickt,
     #     sitzt gerade davor und will den Text ansehen, nicht 30 Sekunden
     #     spaeter ueberrascht werden.
-    if (draft["auto_send"] != -1 and ok and not interactive and _effective_mode(chat) == "auto"
+    if reactivation:
+        manual = "Reaktivierung (manuell)" in (draft["guardrail_note"] or "")
+        tag = "Reaktivierung (manuell)" if manual else "Reaktivierung"
+        fields["guardrail_note"] = " | ".join(filter(None, [tag, note]))
+        if (draft["auto_send"] == 1 and ok and not manual and not interactive
+                and not _draft_is_edited(draft) and _effective_mode(chat) == "auto"):
+            fields["auto_send"] = 1
+            fields["scheduled_send_at"] = draft["scheduled_send_at"]
+    elif (draft["auto_send"] != -1 and ok and not interactive and _effective_mode(chat) == "auto"
             and not _draft_is_edited(draft)):
         delay_min = int(db.get_setting("send_delay_min_seconds", 20))
         delay_max = int(db.get_setting("send_delay_max_seconds", 90))
@@ -1723,6 +1817,8 @@ def recheck_pending_cycle() -> None:
                              newer_message_uuids=[msg.get("uuid") for msg in newer])
 
         # --- Fall 1: veraltet (Fan hat weitergeschrieben) ---
+        if _cancel_reactivation_if_answered(draft, newer):
+            continue
         if newer:
             count = _attempts_for_message(draft, newer[-1])
             preview = " | ".join((m.get("text") or "").strip()[:80]

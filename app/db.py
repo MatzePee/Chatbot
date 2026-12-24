@@ -1303,6 +1303,16 @@ def add_reactivation_sent(user_uuid: str, media_uuids: list[str]) -> None:
         conn.commit()
 
 
+def last_sent_draft(user_uuid: str) -> Optional[sqlite3.Row]:
+    """Last confirmed send in this chat, including the final edited text."""
+    with _lock:
+        return get_conn().execute(
+            "SELECT id, edited_text, generated_text, inbound_uuid FROM drafts "
+            "WHERE user_uuid = ? AND status = 'sent' ORDER BY sent_at DESC, id DESC LIMIT 1",
+            (user_uuid,),
+        ).fetchone()
+
+
 def last_sent_at(user_uuid: str) -> Optional[float]:
     with _lock:
         row = get_conn().execute(
